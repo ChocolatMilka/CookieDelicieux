@@ -1,0 +1,218 @@
+// dough — le façonnage : cuit une fois pour toutes les cartes du biscuit.
+//
+// Le biscuit est un disque plein déformé par des cartes vues du dessus. Les
+// calculer au démarrage permet d'y mettre beaucoup de détail (craquelures,
+// grain, pépites, morsure, marques de grille) sans rien payer à chaque image.
+
+use noise::crackle;
+use noise::fbm;
+use noise::hash2;
+use noise::lerp;
+use noise::noise2;
+use noise::sat;
+use noise::smooth;
+
+use smalt::Mem;
+
+/** Côté des cartes, en texels. */
+const MAP_N : i32 = 640;
+
+/** Les cartes couvrent [-MAP_EXT, MAP_EXT] en x et z. */
+const MAP_EXT : f64 = 1.2;
+
+/** Canaux par texel, en f32. */
+const CHANNELS : i32 = 8;
+
+const CH_EDGE : i64 = 0;   // distance signée au contour, morsure comprise
+const CH_TOP : i64 = 1;    // relief du dessus
+const CH_BOT : i64 = 2;    // relief du dessous
+const CH_CHIP : i64 = 3;   // 1 sur une pépite
+const CH_TONE : i64 = 4;   // cuisson : 0 pâle .. 1 brun
+const CH_CAVITY : i64 = 5; // creux (négatif) et bosses (positif)
+const CH_BITE : i64 = 6;   // proximité de la morsure
+const CH_SALT : i64 = 7;   // cristaux de sucre
+
+const CHIP_MAX : i32 = 27;
+
+/** x, z, rayon, angle, hauteur, y du centre. */
+const CHIP_STRIDE : i64 = 6;
+
+/** Centre de la morsure. */
+const BITE_X : f64 = 0.86;
+const BITE_Z : f64 = 0.56;
+
+/** Sème les pépites sans qu'elles se touchent ; répond leur nombre. */
+fn sowChips(chips : i64) : i32 {
+    var n : i32 = 0;
+    var k : i64 = 0;
+    while (k < 1500 && n < CHIP_MAX) {
+        let x : f64 = hash2(k, 11, 5) * 1.9 - 0.95;
+        let z : f64 = hash2(k, 23, 5) * 1.9 - 0.95;
+        let big : f64 = hash2(k, 37, 5);
+        let r : f64 = 0.050 + 0.072 * big;
+        var ok : bool = (x * x + z * z).sqrt() + r < 0.93;
+        for (i of 0..n) {
+            let o : i64 = (i as i64) * CHIP_STRIDE;
+            let dx : f64 = Mem::realOf(chips, o) - x;
+            let dz : f64 = Mem::realOf(chips, o + 1) - z;
+            if ((dx * dx + dz * dz).sqrt() < (Mem::realOf(chips, o + 2) + r) * 1.45) {
+                ok = false;
+            }
+        }
+        if (ok) {
+            let o : i64 = (n as i64) * CHIP_STRIDE;
+            Mem::putRealOf(chips, o, x);
+            Mem::putRealOf(chips, o + 1, z);
+            Mem::putRealOf(chips, o + 2, r);
+            Mem::putRealOf(chips, o + 3, hash2(k, 41, 5) * 6.283);
+            Mem::putRealOf(chips, o + 4, 0.030 + r * 0.42);
+            Mem::putRealOf(chips, o + 5, hash2(k, 53, 5) * 0.16 - 0.07);
+            n = n + 1;
+        }
+        k = k + 1;
+    }
+    return n;
+}
+
+/** Distance signée à la morsure : une grande bouchée, et la trace des dents. */
+fn biteAt(x : f64, z : f64) : f64 {
+    let dx : f64 = x - BITE_X;
+    let dz : f64 = z - BITE_Z;
+    var d : f64 = (dx * dx + dz * dz).sqrt() - 0.36;
+    for (i of 0..9) {
+        let a : f64 = 2.05 + (i as f64) * 0.42;
+        let tx : f64 = dx - a.cos() * 0.345;
+        let tz : f64 = dz - a.sin() * 0.345;
+        d = d.min((tx * tx + tz * tz).sqrt() - 0.092);
+    }
+    return d + fbm(x * 16.0, z * 16.0, 71) * 0.03;
+}
+
+/** Cuit les lignes [from, to) des cartes. */
+fn bakeRows(map : i64, chips : i64, count : i32, from : i32, to : i32) : i32 {
+    for (j of from..to) {
+        for (i of 0..MAP_N) {
+            let x : f64 = (((i as f64) + 0.5) / (MAP_N as f64) * 2.0 - 1.0) * MAP_EXT;
+            let z : f64 = (((j as f64) + 0.5) / (MAP_N as f64) * 2.0 - 1.0) * MAP_EXT;
+            let at : i64 = ((j as i64) * MAP_N + i) * CHANNELS;
+            let r : f64 = (x * x + z * z).sqrt();
+
+            // Contour : un rond fait à la main.
+            let edge : f64 = r - 1.0 - fbm(x * 2.2 + 4.0, z * 2.2, 3) * 0.13
+                - fbm(x * 9.0, z * 9.0, 8) * 0.035;
+            let bite : f64 = biteAt(x, z);
+            let near : f64 = 1.0
+                - smooth(0.0, 0.05, bite.abs().min((edge.max(-bite) + bite).abs()));
+
+            // Craquelures : deux réseaux de Voronoï, tordus, inégalement ouverts.
+            let wx : f64 = x + fbm(x * 5.0, z * 5.0, 21) * 0.22;
+            let wz : f64 = z + fbm(x * 5.0 + 9.0, z * 5.0, 22) * 0.22;
+            let open : f64 = smooth(0.32, 0.62, noise2(x * 2.6 + 3.0, z * 2.6, 31));
+            let big : f64 = (1.0 - smooth(0.0, 0.15, crackle(wx * 3.1, wz * 3.1, 41)))
+                * (0.3 + 0.7 * open);
+            let small : f64 = (1.0 - smooth(0.0, 0.16, crackle(wx * 8.5, wz * 8.5, 43)))
+                * (1.0 - open * 0.5);
+            let crack : f64 = (big + small * 0.33).min(1.0);
+
+            let grain : f64 = fbm(x * 13.0, z * 13.0, 51) * 0.034
+                + fbm(x * 42.0, z * 42.0, 52) * 0.015;
+            var top : f64 = 0.055 * (1.0 - r * r) + fbm(x * 3.4, z * 3.4, 50) * 0.07 + grain
+                - crack * 0.060;
+
+            // Pépites : morceaux arrondis, facettés, bordés d'un bourrelet de pâte.
+            var chip : f64 = 0.0;
+            for (c of 0..count) {
+                let o : i64 = (c as i64) * CHIP_STRIDE;
+                let dx : f64 = x - Mem::realOf(chips, o);
+                let dz : f64 = z - Mem::realOf(chips, o + 1);
+                let rad : f64 = Mem::realOf(chips, o + 2);
+                if (dx.abs() < rad * 1.7 && dz.abs() < rad * 1.7) {
+                    let ang : f64 = Mem::realOf(chips, o + 3);
+                    let u : f64 = ((dx * ang.cos() + dz * ang.sin()) / rad).abs();
+                    let v : f64 = ((dz * ang.cos() - dx * ang.sin()) / rad * 1.14).abs();
+                    let m : f64 = (u * u * u + v * v * v).max(0.000001).pow(0.3333)
+                        + fbm(x * 15.0, z * 15.0, 61 + (c as i64)) * 0.28;
+                    let inside : f64 = 1.0 - smooth(0.90, 1.03, m);
+                    let high : f64 = Mem::realOf(chips, o + 4);
+                    let dome : f64 = high * (1.0 - 0.45 * m * m) + high * 0.55 * sat(1.0 - m * 1.9)
+                        + fbm(x * 24.0, z * 24.0, 63) * 0.010;
+                    let ring : f64 = (m - 1.22) / 0.15;
+                    let gap : f64 = (m - 1.03) / 0.07;
+                    top = top + (-(ring * ring)).exp() * 0.016 - (-(gap * gap)).exp() * 0.018;
+                    top = lerp(top, 0.055 * (1.0 - r * r) + dome, inside);
+                    chip = chip.max(inside);
+                }
+            }
+
+            // Dessous : plat, marqué par la grille de cuisson.
+            let gx : f64 = ((x * 7.0 - (x * 7.0).floor()) - 0.5).abs();
+            let gz : f64 = ((z * 7.0 - (z * 7.0).floor()) - 0.5).abs();
+            let grid : f64 = 1.0 - smooth(0.03, 0.11, gx.min(gz));
+            let bot : f64 = fbm(x * 11.0, z * 11.0, 81) * 0.022
+                + fbm(x * 38.0, z * 38.0, 82) * 0.012
+                - grid * 0.024;
+
+            // Cuisson : bords bruns, craquelures pâles, taches de caramel.
+            let tone : f64 = 0.30 + 0.50 * smooth(0.50, 1.02, r) + fbm(x * 4.0, z * 4.0, 91) * 0.60
+                + fbm(x * 20.0, z * 20.0, 92) * 0.35
+                - crack * 0.32;
+
+            let sugar : f64 = smooth(0.80, 0.90, noise2(x * 62.0, z * 62.0, 95))
+                * smooth(0.45, 0.60, noise2(x * 5.0, z * 5.0, 96))
+                * (1.0 - chip);
+
+            Mem::putFloatOf(map, at + CH_EDGE, edge.max(-bite));
+            Mem::putFloatOf(map, at + CH_TOP, top + sugar * 0.010);
+            Mem::putFloatOf(map, at + CH_BOT, bot);
+            Mem::putFloatOf(map, at + CH_CHIP, chip);
+            Mem::putFloatOf(map, at + CH_TONE, sat(tone));
+            Mem::putFloatOf(map, at + CH_CAVITY, 0.0);
+            Mem::putFloatOf(map, at + CH_BITE, near);
+            Mem::putFloatOf(map, at + CH_SALT, sugar);
+        }
+    }
+    return 0;
+}
+
+/** Le relief moins sa moyenne alentour : ce qui assombrit les creux. */
+fn cavityRows(map : i64, from : i32, to : i32) : i32 {
+    for (j of from..to) {
+        for (i of 0..MAP_N) {
+            var sum : f64 = 0.0;
+            var n : f64 = 0.0;
+            for (b of 0..7) {
+                for (a of 0..7) {
+                    let u : i32 = i + (a - 3) * 4;
+                    let v : i32 = j + (b - 3) * 4;
+                    if (u >= 0 && v >= 0 && u < MAP_N && v < MAP_N) {
+                        sum = sum + Mem::floatOf(map, ((v as i64) * MAP_N + u) * CHANNELS + CH_TOP);
+                        n = n + 1.0;
+                    }
+                }
+            }
+            let at : i64 = ((j as i64) * MAP_N + i) * CHANNELS;
+            Mem::putFloatOf(map, at + CH_CAVITY, Mem::floatOf(map, at + CH_TOP) - sum / n);
+        }
+    }
+    return 0;
+}
+
+/** Cuit tout, en parallèle. */
+fn bake(map : i64, chips : i64) : i32 {
+    let count : i32 = sowChips(chips);
+    var jobs : Future<i32>[40];
+    for (k of 0..40) {
+        jobs[k] = spawn bakeRows(map, chips, count, k * 16, k * 16 + 16);
+    }
+    for (k of 0..40) {
+        let done : i32 = await jobs[k];
+    }
+    var blur : Future<i32>[40];
+    for (k of 0..40) {
+        blur[k] = spawn cavityRows(map, k * 16, k * 16 + 16);
+    }
+    for (k of 0..40) {
+        let done : i32 = await blur[k];
+    }
+    return count;
+}

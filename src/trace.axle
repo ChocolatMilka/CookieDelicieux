@@ -1,0 +1,332 @@
+// trace — lancer de rayons (sphere tracing) dans le biscuit, puis éclairage.
+//
+// Tout se passe dans le repère du biscuit : c'est la caméra et la lumière
+// qu'on tourne, jamais la matière.
+
+use dough::BITE_X;
+use dough::BITE_Z;
+use dough::CHANNELS;
+use dough::CHIP_STRIDE;
+use dough::CH_BITE;
+use dough::CH_BOT;
+use dough::CH_CAVITY;
+use dough::CH_CHIP;
+use dough::CH_EDGE;
+use dough::CH_SALT;
+use dough::CH_TONE;
+use dough::CH_TOP;
+use dough::MAP_EXT;
+use dough::MAP_N;
+use noise::lerp;
+use noise::noise3;
+use noise::sat;
+use noise::smooth;
+
+use smalt::Mem;
+
+/** Demi-épaisseur du biscuit. */
+const HALF : f64 = 0.145;
+
+/** Rien du biscuit ne dépasse ce cylindre. */
+const BOUND_R : f64 = 1.13;
+const BOUND_Y : f64 = 0.33;
+
+const CRUMBS : i32 = 18;
+
+/** x, y, z, rayon. */
+const CRUMB_STRIDE : i64 = 4;
+
+struct V3 {
+    x : f64;
+    y : f64;
+    z : f64;
+}
+
+fn v3(x : f64, y : f64, z : f64) : V3 {
+    return V3 { x: x, y: y, z: z };
+}
+
+fn dot(a : V3, b : V3) : f64 {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+fn along(o : V3, d : V3, t : f64) : V3 {
+    return v3(o.x + d.x * t, o.y + d.y * t, o.z + d.z * t);
+}
+
+fn unit(a : V3) : V3 {
+    let k : f64 = 1.0 / dot(a, a).max(0.000000000001).sqrt();
+    return v3(a.x * k, a.y * k, a.z * k);
+}
+
+fn mixV(a : V3, b : V3, t : f64) : V3 {
+    return v3(lerp(a.x, b.x, t), lerp(a.y, b.y, t), lerp(a.z, b.z, t));
+}
+
+/** Tout ce qu'une image partage entre ses rayons. */
+struct Scene {
+    map       : i64;
+    chips     : i64;
+    chipCount : i32;
+    crumbs    : i64;
+    eye       : V3;
+    right     : V3;
+    up        : V3;
+    fwd       : V3;
+    sun       : V3;
+    rim       : V3;
+}
+
+/** Position d'un point dans les cartes, prête pour l'interpolation. */
+struct Spot {
+    at : i64;
+    fx : f64;
+    fz : f64;
+}
+
+fn spotAt(x : f64, z : f64) : Spot {
+    let n : f64 = MAP_N as f64;
+    let lim : f64 = n - 1.01;
+    let u : f64 = ((x / MAP_EXT * 0.5 + 0.5) * n - 0.5).max(0.0).min(lim);
+    let v : f64 = ((z / MAP_EXT * 0.5 + 0.5) * n - 0.5).max(0.0).min(lim);
+    let iu : i64 = u.floorToInt() as i64;
+    let iv : i64 = v.floorToInt() as i64;
+    return Spot { at: (iv * MAP_N + iu) * CHANNELS, fx: u - (iu as f64), fz: v - (iv as f64) };
+}
+
+/** Un canal, interpolé. */
+fn read(map : i64, s : Spot, ch : i64) : f64 {
+    let a : i64 = s.at + ch;
+    let row : i64 = (MAP_N as i64) * CHANNELS;
+    let p : f64 = lerp(Mem::floatOf(map, a), Mem::floatOf(map, a + CHANNELS), s.fx);
+    let q : f64 = lerp(Mem::floatOf(map, a + row), Mem::floatOf(map, a + row + CHANNELS), s.fx);
+    return lerp(p, q, s.fz);
+}
+
+/** Distance signée au biscuit. */
+fn field(map : i64, p : V3) : f64 {
+    let s : Spot = spotAt(p.x, p.z);
+    var edge : f64 = read(map, s, CH_EDGE);
+    let bite : f64 = read(map, s, CH_BITE);
+    let hi : f64 = HALF + read(map, s, CH_TOP);
+    let lo : f64 = -HALF - read(map, s, CH_BOT);
+    if (bite > 0.02 && edge > -0.06 && edge < 0.06) {
+        // La mie arrachée : du relief en 3D, là où une carte ne sait que strier.
+        edge = edge
+            + bite
+                * ((noise3(p.x * 15.0, p.y * 15.0, p.z * 15.0, 7) - 0.5) * 0.055
+                    + (noise3(p.x * 38.0, p.y * 38.0, p.z * 38.0, 9) - 0.5) * 0.026);
+    }
+    let round : f64 = lerp(0.115, 0.014, bite);
+    let qx : f64 = edge + round;
+    let qy : f64 = (p.y - (hi + lo) * 0.5).abs() - (hi - lo) * 0.5 + round;
+    let ox : f64 = qx.max(0.0);
+    let oy : f64 = qy.max(0.0);
+    return (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - round;
+}
+
+fn normalAt(map : i64, p : V3) : V3 {
+    let e : f64 = 0.0042;
+    return unit(v3(
+        field(map, v3(p.x + e, p.y, p.z)) - field(map, v3(p.x - e, p.y, p.z)),
+        field(map, v3(p.x, p.y + e, p.z)) - field(map, v3(p.x, p.y - e, p.z)),
+        field(map, v3(p.x, p.y, p.z + e)) - field(map, v3(p.x, p.y, p.z - e))
+    ));
+}
+
+/** Distance du premier contact, ou -1. */
+fn march(map : i64, o : V3, d : V3) : f64 {
+    // D'abord la boîte : la plupart des rayons s'arrêtent là.
+    var dy : f64 = d.y;
+    if (d.y.abs() < 0.000001) {
+        dy = 0.000001;
+    }
+    let y0 : f64 = (-BOUND_Y - o.y) / dy;
+    let y1 : f64 = (BOUND_Y - o.y) / dy;
+    let a : f64 = (d.x * d.x + d.z * d.z).max(0.0000001);
+    let b : f64 = o.x * d.x + o.z * d.z;
+    let disc : f64 = b * b - a * (o.x * o.x + o.z * o.z - BOUND_R * BOUND_R);
+    if (disc <= 0.0) {
+        return -1.0;
+    }
+    let root : f64 = disc.sqrt();
+    var t : f64 = y0.min(y1).max((-b - root) / a).max(0.0);
+    let far : f64 = y0.max(y1).min((-b + root) / a);
+    for (i of 0..110) {
+        if (t > far) {
+            return -1.0;
+        }
+        let h : f64 = field(map, along(o, d, t));
+        if (h < 0.0012) {
+            return t;
+        }
+        t = t + (h * 0.66).max(0.0015);
+    }
+    return t;
+}
+
+/** Ombre portée douce : 0 à l'ombre, 1 au soleil. */
+fn shadow(map : i64, p : V3, l : V3) : f64 {
+    var t : f64 = 0.012;
+    var lit : f64 = 1.0;
+    for (i of 0..26) {
+        let q : V3 = along(p, l, t);
+        if (q.y.abs() > BOUND_Y || q.x * q.x + q.z * q.z > BOUND_R * BOUND_R) {
+            return lit;
+        }
+        let h : f64 = field(map, q);
+        if (h < 0.0006) {
+            return 0.0;
+        }
+        lit = lit.min(h * 13.0 / t);
+        t = t + (h * 0.8).max(0.010);
+    }
+    return lit;
+}
+
+fn doughColour(tone : f64) : V3 {
+    let pale : V3 = v3(0.80, 0.50, 0.205);
+    let gold : V3 = v3(0.62, 0.295, 0.080);
+    let brown : V3 = v3(0.33, 0.125, 0.035);
+    if (tone < 0.5) {
+        return mixV(pale, gold, tone * 2.0);
+    }
+    return mixV(gold, brown, tone * 2.0 - 1.0);
+}
+
+/** Matière, normale et creux d'un point touché, mis en lumière. */
+fn light(s : Scene, p : V3, n : V3, d : V3, albedo : V3, gloss : f64, occ : f64, lit : f64) : V3 {
+    let key : f64 = dot(n, s.sun).max(0.0) * lit;
+    let sky : f64 = (0.5 + 0.5 * dot(n, s.up)) * occ;
+    let edge : f64 = (1.0 + dot(n, d)).max(0.0);
+    let back : f64 = dot(n, s.rim).max(0.0) * occ;
+    let half : V3 = unit(v3(s.sun.x - d.x, s.sun.y - d.y, s.sun.z - d.z));
+    let nh : f64 = dot(n, half).max(0.0);
+    let spec : f64 = (nh.pow(42.0) * lit + edge * edge * edge * 0.10 * occ) * gloss;
+    return v3(
+        albedo.x * (key * 2.55 + sky * 0.62 + back * 0.75) + spec,
+        albedo.y * (key * 2.36 + sky * 0.55 + back * 0.58) + spec * 0.93,
+        albedo.z * (key * 2.00 + sky * 0.44 + back * 0.44) + spec * 0.84
+    );
+}
+
+fn shadeCookie(s : Scene, p : V3, d : V3) : V3 {
+    let spot : Spot = spotAt(p.x, p.z);
+    let n : V3 = normalAt(s.map, p);
+    let lit : f64 = shadow(
+        s.map,
+        v3(p.x + n.x * 0.006, p.y + n.y * 0.006, p.z + n.z * 0.006),
+        s.sun
+    );
+    let bite : f64 = read(s.map, spot, CH_BITE);
+    let edge : f64 = read(s.map, spot, CH_EDGE);
+    let top : f64 = smooth(-0.05, 0.35, n.y);
+    let under : f64 = smooth(0.35, 0.80, -n.y);
+    let wall : f64 = bite * smooth(-0.045, -0.018, edge) * (1.0 - smooth(0.55, 0.85, n.y.abs()));
+
+    // La croûte, plus cuite dessous et sur la tranche.
+    let fine : f64 = noise3(p.x * 30.0, p.y * 30.0, p.z * 30.0, 13) - 0.5;
+    let tone : f64 = lerp(0.66 + fine * 0.35, read(s.map, spot, CH_TONE), top);
+    var albedo : V3 = doughColour(sat(tone + under * 0.02 + fine * 0.12));
+    var gloss : f64 = 0.05;
+    var occ : f64 = lerp(0.85, sat(0.80 + read(s.map, spot, CH_CAVITY) * 19.0), top);
+
+    let sugar : f64 = read(s.map, spot, CH_SALT) * top;
+    albedo = mixV(albedo, v3(0.95, 0.88, 0.74), sugar * 0.75);
+    gloss = gloss + sugar * 0.7;
+
+    let cocoa : V3 = v3(0.120, 0.046, 0.020);
+    let chip : f64 = smooth(0.35, 0.65, read(s.map, spot, CH_CHIP)) * top * (1.0 - wall);
+    albedo = mixV(albedo, cocoa, chip);
+    gloss = lerp(gloss, 0.55, chip);
+    occ = lerp(occ, 0.95, chip);
+
+    if (wall > 0.01) {
+        // Dans la morsure : mie claire et alvéolée, et des pépites tranchées.
+        let hole : f64 = noise3(p.x * 24.0, p.y * 24.0, p.z * 24.0, 17);
+        let crumb : V3 = mixV(v3(0.88, 0.60, 0.27), v3(0.60, 0.34, 0.13), smooth(0.50, 0.78, hole));
+        var inner : V3 = crumb;
+        var g : f64 = 0.03;
+        for (c of 0..s.chipCount) {
+            let o : i64 = (c as i64) * CHIP_STRIDE;
+            let dx : f64 = p.x - Mem::realOf(s.chips, o);
+            let dz : f64 = p.z - Mem::realOf(s.chips, o + 1);
+            let dy : f64 = (p.y - Mem::realOf(s.chips, o + 5)) * 1.35;
+            let r : f64 = Mem::realOf(s.chips, o + 2) * 1.12;
+            if (dx * dx + dy * dy + dz * dz < r * r) {
+                inner = cocoa;
+                g = 0.42;
+            }
+        }
+        albedo = mixV(albedo, inner, wall);
+        gloss = lerp(gloss, g, wall);
+        occ = lerp(occ, 1.0 - 0.55 * smooth(0.50, 0.80, hole), wall);
+    }
+    return light(s, p, n, d, albedo, gloss, occ, lit);
+}
+
+/** Les miettes qui flottent autour de la morsure. */
+fn placeCrumbs(crumbs : i64, time : f64) : void {
+    for (i of 0..CRUMBS) {
+        let k : f64 = i as f64;
+        let a : f64 = 0.577 + ((k * 0.618034 - (k * 0.618034).floor()) - 0.5) * 1.5
+            + (time * 0.23 + k).sin() * 0.05;
+        let far : f64 = 0.80 + (k * 0.414 - (k * 0.414).floor()) * 0.56;
+        let o : i64 = (i as i64) * CRUMB_STRIDE;
+        Mem::putRealOf(crumbs, o, a.cos() * far);
+        Mem::putRealOf(crumbs, o + 1, (k * 2.4).sin() * 0.24 + (time * 0.7 + k * 1.7).sin() * 0.03);
+        Mem::putRealOf(crumbs, o + 2, a.sin() * far);
+        Mem::putRealOf(crumbs, o + 3, 0.012 + 0.026 * (k * 0.755 - (k * 0.755).floor()));
+    }
+}
+
+/**
+ * La couleur vue par le rayon (`px`, `py`) du plan image ; `x` négatif quand
+ * il ne touche rien.
+ */
+fn trace(s : Scene, px : f64, py : f64) : V3 {
+    let d : V3 = unit(v3(
+        s.fwd.x + s.right.x * px + s.up.x * py,
+        s.fwd.y + s.right.y * px + s.up.y * py,
+        s.fwd.z + s.right.z * px + s.up.z * py
+    ));
+    var t : f64 = march(s.map, s.eye, d);
+    var crumb : i32 = -1;
+    for (i of 0..CRUMBS) {
+        let o : i64 = (i as i64) * CRUMB_STRIDE;
+        let c : V3 = v3(
+            s.eye.x - Mem::realOf(s.crumbs, o),
+            s.eye.y - Mem::realOf(s.crumbs, o + 1),
+            s.eye.z - Mem::realOf(s.crumbs, o + 2)
+        );
+        let r : f64 = Mem::realOf(s.crumbs, o + 3);
+        let b : f64 = dot(c, d);
+        let disc : f64 = b * b - dot(c, c) + r * r;
+        if (disc > 0.0) {
+            let hit : f64 = -b - disc.sqrt();
+            if (hit > 0.0 && (t < 0.0 || hit < t)) {
+                t = hit;
+                crumb = i;
+            }
+        }
+    }
+    if (t < 0.0) {
+        return v3(-1.0, 0.0, 0.0);
+    }
+    let p : V3 = along(s.eye, d, t);
+    if (crumb < 0) {
+        return shadeCookie(s, p, d);
+    }
+    let o : i64 = (crumb as i64) * CRUMB_STRIDE;
+    let bump : f64 = noise3(p.x * 60.0, p.y * 60.0, p.z * 60.0, 23) - 0.5;
+    let n : V3 = unit(v3(
+        (p.x - Mem::realOf(s.crumbs, o)) / Mem::realOf(s.crumbs, o + 3) + bump,
+        (p.y - Mem::realOf(s.crumbs, o + 1)) / Mem::realOf(s.crumbs, o + 3) - bump,
+        (p.z - Mem::realOf(s.crumbs, o + 2)) / Mem::realOf(s.crumbs, o + 3) + bump
+    ));
+    var paint : V3 = doughColour(0.25 + bump * 0.5);
+    if (crumb % 5 == 0) {
+        paint = v3(0.12, 0.046, 0.02);
+    }
+    return light(s, p, n, d, paint, 0.1, 0.9, 1.0);
+}

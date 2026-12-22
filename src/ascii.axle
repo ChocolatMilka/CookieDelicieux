@@ -1,0 +1,289 @@
+// ascii — des échantillons de lumière aux caractères.
+//
+// Chaque case reçoit 2 x 3 rayons. On ne choisit pas le caractère d'après sa
+// seule densité mais d'après sa *forme* : celui dont l'encre est répartie comme
+// la lumière dans la case. C'est ce qui rend nets les bords et les craquelures.
+
+use trace::Scene;
+use trace::V3;
+use trace::trace;
+
+use smalt::{BitmapFont, Face, Frame, Mem, Surface};
+
+const FIRST : i32 = 32;
+const GLYPHS : i32 = 95;
+
+/** Niveaux de lumière par sous-case dans la table de choix. */
+const LEVELS : i32 = 7;
+
+/** 7 puissance 6. */
+const TABLE : i32 = 117649;
+
+/** Largeur, en pixels de la police, dans laquelle un caractère est tassé. */
+const PEN : f64 = 9.0;
+
+/** Une taille de case : l'encre de chaque caractère et la table de choix. */
+class Atlas : Closeable {
+    pub cw   : i32;
+    pub ch   : i32;
+    pub ink  : i64;
+    pub pick : i64;
+
+    constructor(font : BitmapFont, cw : i32, ch : i32) {
+        self.cw = cw;
+        self.ch = ch;
+        self.ink = Mem::takeZeroed((GLYPHS as i64) * cw * ch * 4);
+        self.pick = Mem::takeZeroed((TABLE as i64) * 4);
+        self.draw(font);
+        self.learn();
+    }
+
+    /** Rééchantillonne la police de smalt dans des cases de même largeur. */
+    fn draw(mut self, font : BitmapFont) : void {
+        let sheet = new Surface(24, 20);
+        defer sheet.close();
+        let f : Frame = sheet.frame();
+        for (g of 0..GLYPHS) {
+            f.fill(0);
+            let adv : f64 = font.glyph(f, 4, 13, FIRST + g, 0xFFFFFF) as f64;
+            let span : f64 = adv.max(PEN);
+            let left : f64 = 4.0 + (adv - span) * 0.5;
+            for (y of 0..self.ch) {
+                for (x of 0..self.cw) {
+                    var sum : i32 = 0;
+                    for (v of 0..6) {
+                        for (u of 0..6) {
+                            let sx : f64 = left
+                                + ((x as f64) + ((u as f64) + 0.5) / 6.0) / (self.cw as f64) * span;
+                            let sy : f64 = 1.5
+                                + ((y as f64) + ((v as f64) + 0.5) / 6.0) / (self.ch as f64) * 15.0;
+                            sum = sum
+                                + (f.at(sx.floorToInt() as i32, sy.floorToInt() as i32) & 255);
+                        }
+                    }
+                    let at : i64 = ((g * self.ch + y) * self.cw + x) as i64;
+                    Mem::putWordOf(self.ink, at, (sum / 30).min(255));
+                }
+            }
+        }
+    }
+
+    /** Pour chaque répartition de lumière possible, le caractère le plus proche. */
+    fn learn(mut self) : void {
+        let shape : f64[] = new f64[570];
+        var best : f64 = 0.001;
+        for (g of 0..GLYPHS) {
+            for (k of 0..6) {
+                var sum : f64 = 0.0;
+                var n : f64 = 0.0;
+                for (y of 0..self.ch) {
+                    for (x of 0..self.cw) {
+                        if ((y * 3 / self.ch) * 2 + x * 2 / self.cw == k) {
+                            sum = sum
+                                + (Mem::wordOf(
+                                    self.ink,
+                                    ((g * self.ch + y) * self.cw + x) as i64
+                                ) as f64);
+                            n = n + 1.0;
+                        }
+                    }
+                }
+                shape[g * 6 + k] = sum / n.max(1.0);
+                best = best.max(sum / n.max(1.0));
+            }
+        }
+        for (i of 0..570) {
+            shape[i] = (shape[i] / best * 1.12).min(1.0);
+        }
+        for (i of 0..TABLE) {
+            var want : f64[6];
+            var rest : i32 = i;
+            for (k of 0..6) {
+                want[k] = ((rest % LEVELS) as f64) / ((LEVELS - 1) as f64);
+                rest = rest / LEVELS;
+            }
+            var near : f64 = 99.0;
+            var pick : i32 = 0;
+            for (g of 0..GLYPHS) {
+                var d : f64 = 0.0;
+                for (k of 0..6) {
+                    let e : f64 = shape[g * 6 + k] - want[k];
+                    d = d + e * e;
+                }
+                if (d < near) {
+                    near = d;
+                    pick = g;
+                }
+            }
+            Mem::putWordOf(self.pick, i as i64, pick);
+        }
+    }
+
+    pub fn close(self) : void {
+        Mem::release(self.ink);
+        Mem::release(self.pick);
+    }
+}
+
+/** Où écrire, et avec quoi. */
+struct Page {
+    px   : i64;
+    w    : i32;
+    h    : i32;
+    cols : i32;
+    cw   : i32;
+    ch   : i32;
+    ink  : i64;
+    pick : i64;
+    mode : i32;
+    zoom : f64;
+}
+
+fn byteOf(v : f64) : i32 {
+    return (v.max(0.0).min(1.0) * 255.0).floorToInt() as i32;
+}
+
+/** Compression des hautes lumières puis gamma. */
+fn film(v : f64) : f64 {
+    let c : f64 = v.max(0.0);
+    return (c * (1.0 + c * 0.16) / (1.0 + c * 0.62)).sqrt();
+}
+
+/** Trace et écrit les lignes de caractères [from, to). */
+fn printRows(s : Scene, p : Page, from : i32, to : i32) : i32 {
+    let k : f64 = 2.0 / ((p.h as f64) * p.zoom);
+    let paperR : i32 = 15;
+    let paperG : i32 = 12;
+    let paperB : i32 = 13;
+    for (row of from..to) {
+        for (col of 0..p.cols) {
+            var lum : f64[6];
+            var r : f64 = 0.0;
+            var g : f64 = 0.0;
+            var b : f64 = 0.0;
+            var hits : f64 = 0.0;
+            var peak : f64 = 0.0;
+            for (i of 0..6) {
+                let sx : f64 = ((col as f64) + ((i % 2) as f64) * 0.5 + 0.25) * (p.cw as f64);
+                let sy : f64 = ((row as f64) + (((i / 2) as f64) + 0.5) / 3.0) * (p.ch as f64);
+                let c : V3 = trace(s, (sx - (p.w as f64) * 0.5) * k, ((p.h as f64) * 0.5 - sy) * k);
+                lum[i] = 0.0;
+                if (c.x >= 0.0) {
+                    let cr : f64 = film(c.x);
+                    let cg : f64 = film(c.y);
+                    let cb : f64 = film(c.z);
+                    r = r + cr;
+                    g = g + cg;
+                    b = b + cb;
+                    hits = hits + 1.0;
+                    lum[i] = (0.30 * cr + 0.59 * cg + 0.11 * cb).max(0.05);
+                    peak = peak.max(lum[i]);
+                }
+            }
+
+            var slot : i32 = 0;
+            var ir : i32 = 0;
+            var ig : i32 = 0;
+            var ib : i32 = 0;
+            var br : i32 = paperR;
+            var bg : i32 = paperG;
+            var bb : i32 = paperB;
+            if (hits > 0.0) {
+                r = r / hits;
+                g = g / hits;
+                b = b / hits;
+                // Contraste local : les sous-cases sombres s'effacent davantage.
+                var code : i32 = 0;
+                for (q of 0..6) {
+                    let i : i32 = 5 - q;
+                    let v : f64 = lum[i] / peak;
+                    let tone : f64 = (peak * v * v * 1.22).min(1.0);
+                    code = code * LEVELS
+                        + ((tone * ((LEVELS - 1) as f64) + 0.5).floorToInt() as i32);
+                }
+                slot = Mem::wordOf(p.pick, code as i64);
+                if (slot == 0 && hits > 2.0) {
+                    slot = 14; // jamais de trou dans la matière : un point
+                }
+                let full : f64 = hits / 6.0;
+                if (p.mode == 1) {
+                    let y : f64 = 0.30 * r + 0.59 * g + 0.11 * b;
+                    r = y * 0.35;
+                    g = y;
+                    b = y * 0.48;
+                } else if (p.mode == 2) {
+                    let y : f64 = 0.30 * r + 0.59 * g + 0.11 * b;
+                    r = y;
+                    g = y;
+                    b = y;
+                }
+                // L'encre est ravivée : le caractère porte déjà une part de l'ombre.
+                let gain : f64 = 1.0 / r.max(g).max(b).max(0.05).pow(0.55) * 1.04;
+                ir = byteOf(r * gain);
+                ig = byteOf(g * gain);
+                ib = byteOf(b * gain);
+                let under : f64 = 0.46 * full;
+                br = (br + byteOf(r * under)).min(255);
+                bg = (bg + byteOf(g * under)).min(255);
+                bb = (bb + byteOf(b * under)).min(255);
+            }
+
+            let glyph : i64 = p.ink + ((slot * p.cw * p.ch) as i64) * 4;
+            for (y of 0..p.ch) {
+                var out : i64 = ((row * p.ch + y) as i64) * p.w + col * p.cw;
+                for (x of 0..p.cw) {
+                    let a : i32 = Mem::wordOf(glyph, (y * p.cw + x) as i64);
+                    let cr : i32 = br + (ir - br) * a / 255;
+                    let cg : i32 = bg + (ig - bg) * a / 255;
+                    let cb : i32 = bb + (ib - bb) * a / 255;
+                    Mem::putWordOf(p.px, out, (cr << 16) | (cg << 8) | cb);
+                    out = out + 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+/** Côté, en pixels, d'un point de l'image sans lettres. */
+const DOT : i32 = 2;
+
+/** La même scène sans caractères : un rayon par point, lignes de points [from, to). */
+fn paintRows(s : Scene, p : Page, from : i32, to : i32) : i32 {
+    let k : f64 = 2.0 / ((p.h as f64) * p.zoom);
+    let half : f64 = (DOT as f64) * 0.5;
+    for (row of from..to) {
+        let y0 : i32 = row * DOT;
+        var x0 : i32 = 0;
+        while (x0 < p.w) {
+            let c : V3 = trace(
+                s,
+                ((x0 as f64) + half - (p.w as f64) * 0.5) * k,
+                ((p.h as f64) * 0.5 - (y0 as f64) - half) * k
+            );
+            if (c.x >= 0.0) {
+                var r : f64 = film(c.x);
+                var g : f64 = film(c.y);
+                var b : f64 = film(c.z);
+                let y : f64 = 0.30 * r + 0.59 * g + 0.11 * b;
+                if (p.mode == 1) {
+                    r = y * 0.35;
+                    g = y;
+                    b = y * 0.48;
+                } else if (p.mode == 2) {
+                    r = y;
+                    g = y;
+                    b = y;
+                }
+                let ink : i32 = (byteOf(r) << 16) | (byteOf(g) << 8) | byteOf(b);
+                for (v of y0..(y0 + DOT).min(p.h)) {
+                    for (u of x0..(x0 + DOT).min(p.w)) {
+                        Mem::putWordOf(p.px, (v as i64) * p.w + u, ink);
+                    }
+                }
+            }
+            x0 = x0 + DOT;
+        }
+    }
+    return 0;
+}
