@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=CookieDelicieux
+Comment=A 3D chocolate chip cookie drawn in ASCII
+Comment[fr]=Un cookie aux pépites en 3D, dessiné en ASCII
+Exec=cookiedelicieux
+Icon=cookiedelicieux
+Terminal=false
+Categories=Graphics;3DGraphics;

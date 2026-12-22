@@ -1,0 +1,141 @@
+name: Build
+
+# Every pushed branch and every pull request; release.yml also calls it, so a release ships exactly what this
+# file builds.
+#
+# The compiler is pinned: version and SHA-256 below. To move to another Axle, change the four values together
+# (the sums are in the release's SHA256SUMS).
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      version:
+        description: Version of the Debian package, without the leading v
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  AXLE_VERSION: '0.25.0'
+  AXLE_URL: 'https://github.com/Axle-lang/Axle/releases/download/v0.25.0'
+  AXLE_MSI_SHA256: 'e1b6f350d14bc32209b04310ed869d6792c6f9200c6dfd4ab426e1e7f5513b29'
+  AXLE_DEB_SHA256: '834109a40d2d2d56f1233e5d6b651c62630b46290b07599845daf0538d3afad0'
+
+jobs:
+  windows:
+    name: Windows x86_64 (.exe)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Install Axle
+        shell: pwsh
+        run: |
+          $msi = Join-Path $env:RUNNER_TEMP 'axle.msi'
+          Invoke-WebRequest -UseBasicParsing -OutFile $msi `
+            -Uri "$env:AXLE_URL/axle-$env:AXLE_VERSION-x86_64.msi"
+          if ((Get-FileHash $msi -Algorithm SHA256).Hash -ne $env:AXLE_MSI_SHA256) {
+            throw 'the Axle installer does not match its pinned SHA-256'
+          }
+          $p = Start-Process msiexec.exe -Wait -PassThru `
+            -ArgumentList '/i', "`"$msi`"", '/qn', '/norestart'
+          if ($p.ExitCode -ne 0) { throw "msiexec failed with exit code $($p.ExitCode)" }
+          $dir = 'C:\Program Files (x86)\Axle', 'C:\Program Files\Axle' |
+            Where-Object { Test-Path (Join-Path $_ 'axle.exe') } | Select-Object -First 1
+          if (-not $dir) { throw 'the MSI installed, but axle.exe was not found' }
+          Add-Content -Path $env:GITHUB_PATH -Value $dir
+          # axle links with lld-link.exe, which comes from the runner's LLVM.
+          if (-not (Get-Command lld-link.exe -ErrorAction SilentlyContinue)) {
+            throw 'lld-link.exe is not on PATH; axle cannot link a Windows binary without it'
+          }
+
+      - name: Check the compiler version
+        shell: pwsh
+        run: |
+          $got = axle --version
+          if ($got -ne "axle $env:AXLE_VERSION") { throw "expected axle $env:AXLE_VERSION, got $got" }
+
+      # smalt is a submodule and has one of its own (calx).
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Build
+        run: axle build -O 3
+
+      - name: Bake one cookie
+        shell: pwsh
+        run: |
+          foreach ($flag in '', '--sans-lettres') {
+            Remove-Item biscuit.bmp -ErrorAction SilentlyContinue
+            $a = @('--snap', '0.85', '0.25', '1.18', '1') + @($flag | Where-Object { $_ })
+            $p = Start-Process .\target\biscuit.exe -ArgumentList $a -PassThru -NoNewWindow
+            $null = $p.Handle   # or ExitCode is lost
+            if (-not $p.WaitForExit(60000)) { $p.Kill(); throw 'no picture after a minute' }
+            if ($p.ExitCode -ne 0) { throw "biscuit.exe exited with $($p.ExitCode)" }
+            if ((Get-Item biscuit.bmp).Length -lt 1MB) { throw 'biscuit.bmp is too small' }
+          }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: target/biscuit.exe
+          if-no-files-found: error
+
+  linux:
+    name: Linux x86_64 (.deb)
+    # Pinned: the image decides the oldest glibc the package accepts. Axle 0.25.0 needs 2.36, so not 22.04.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      # The -dev packages are for the linker; the program runs against the libX11 and libasound of any desktop.
+      - name: Install Axle and the link libraries
+        run: |
+          deb="$RUNNER_TEMP/axle.deb"
+          curl -fsSL --retry 3 -o "$deb" "$AXLE_URL/axle_${AXLE_VERSION}_amd64.deb"
+          echo "$AXLE_DEB_SHA256  $deb" | sha256sum -c -
+          sudo apt-get update
+          sudo apt-get install -y "$deb" libx11-dev libasound2-dev xvfb desktop-file-utils
+
+      - name: Check the compiler version
+        run: test "$(axle --version)" = "axle $AXLE_VERSION"
+
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Build
+        run: axle build -O 3
+
+      - name: Package
+        env:
+          VERSION: ${{ inputs.version || format('0.0.0~ci{0}', github.run_number) }}
+        run: bash packaging/deb.sh "$VERSION"
+
+      # Installed for real, then run by its installed name.
+      - name: Install the package and bake one cookie
+        run: |
+          sudo apt-get install -y ./dist/*.deb
+          desktop-file-validate /usr/share/applications/cookiedelicieux.desktop
+          cd "$RUNNER_TEMP"
+          for flag in "" --sans-lettres; do
+            rm -f biscuit.bmp
+            timeout 60 xvfb-run -a -s '-screen 0 1280x900x24' cookiedelicieux --snap 0.85 0.25 1.18 1 $flag
+            test "$(stat -c %s biscuit.bmp)" -gt 1000000
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: dist/*.deb
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-snapshot
+          path: ${{ runner.temp }}/biscuit.bmp
+          retention-days: 7

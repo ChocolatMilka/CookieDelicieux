@@ -1,6 +1,8 @@
 [package]
 name = "biscuit"
 version = "0.1.0"
+axle = ">=0.25"
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
 
 [dependencies]
 smalt = { path = "vendor/smalt" }

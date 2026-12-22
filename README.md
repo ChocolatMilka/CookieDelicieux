@@ -15,15 +15,26 @@ And yes, someone took a bite:
 
 ![Close-up of the bite](docs/bite.png)
 
+## Download
+
+Each [release](https://github.com/ChocolatMilka/CookieDelicieux/releases) carries a
+Windows `.exe`, which needs no installation, and a `.deb` for 64-bit Debian and Ubuntu
+desktops. The package installs the `cookiedelicieux` command and a menu entry:
+
+```
+sudo apt install ./cookiedelicieux_*_amd64.deb
+```
+
 ## Build and run
 
-You need the Axle compiler, 0.25 or newer. Developed and tested on Windows 11.
+You need the Axle compiler; the project is built with version 0.25.0. On Linux, also
+install `libx11-dev` and `libasound2-dev`.
 
 ```
 git clone --recursive https://github.com/ChocolatMilka/CookieDelicieux
 cd CookieDelicieux
 axle build -O 3
-target\biscuit.exe
+target\biscuit.exe        # Linux: target/biscuit
 ```
 
 `--recursive` matters: smalt is a git submodule, and it has a submodule of its own.
@@ -71,6 +82,15 @@ The on-screen help is in French.
 Frames are split into bands of rows and rendered in parallel on the CPU.
 `src/noise.axle` holds the noise functions, and `src/main.axle` the window, input and
 main loop. Code comments are in French.
+
+## Releasing
+
+Push a version tag; GitHub Actions builds, tests and publishes both files:
+
+```
+git tag v1.0.0
+git push origin v1.0.0
+```
 
 ## Credits
 
