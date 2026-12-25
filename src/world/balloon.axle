@@ -1,0 +1,275 @@
+// balloon — la montgolfière : le biscuit de cookie/dough, en vrai maillage cette fois,
+// sa peinture, et la nacelle qui pend dessous.
+//
+// Le biscuit est balayé en polaire : pour chaque angle on cherche où finit la pâte
+// (morsure comprise), puis on descend le dessus, la tranche arrondie et le dessous.
+
+use crate::cookie::dough::CHANNELS;
+use crate::cookie::dough::CH_BITE;
+use crate::cookie::dough::CH_BOT;
+use crate::cookie::dough::CH_CAVITY;
+use crate::cookie::dough::CH_CHIP;
+use crate::cookie::dough::CH_EDGE;
+use crate::cookie::dough::CH_SALT;
+use crate::cookie::dough::CH_TONE;
+use crate::cookie::dough::CH_TOP;
+use crate::cookie::dough::MAP_EXT;
+use crate::cookie::dough::MAP_N;
+use crate::cookie::trace::HALF;
+use crate::cookie::trace::read;
+use crate::cookie::trace::spotAt;
+use crate::core::noise::lerp;
+use crate::core::noise::noise2;
+use crate::core::noise::smooth;
+use crate::core::vec::V3;
+use crate::core::vec::unit;
+use crate::core::vec::v3;
+use crate::world::kit::Kit;
+use crate::world::kit::M_COOKIE;
+use crate::world::kit::M_LAMP;
+use crate::world::kit::M_PLAIN;
+use crate::world::kit::M_WALL;
+use crate::world::kit::PI;
+use crate::world::kit::hex;
+
+use calx::{Vec2d, Vec3d, Vec4d};
+use smalt::{Image, Mem, MeshBuilder, RawVertex};
+
+/** Les couches de la peinture. */
+const L_TOP : i32 = 0;
+const L_UNDER : i32 = 1;
+const L_CRUMB : i32 = 2;
+
+/** Anneaux de la tranche, entre le dessus et le dessous. */
+const RIM : i32 = 14;
+
+/** Rangées du dessous : il est presque plat. */
+const UNDER : i32 = 24;
+
+/** Où finit la pâte dans la direction `a`. */
+fn rimAt(map : i64, a : f64) : f64 {
+    var r : f64 = 0.35;
+    while (r < 1.15) {
+        if (read(map, spotAt(a.cos() * r, a.sin() * r), CH_EDGE) > 0.0) {
+            return r;
+        }
+        r = r + 0.003;
+    }
+    return r;
+}
+
+/** Le maillage du biscuit, posé à plat, de rayon 1 : `cols` angles, `rings` anneaux. */
+fn buildCookie(map : i64, cols : i32, rings : i32) : MeshBuilder {
+    let rows : i32 = rings + RIM + UNDER;
+    let n : i64 = ((rows + 1) as i64) * cols;
+    let pos : i64 = Mem::take(n * 24);
+    let b = new MeshBuilder((n as i32) + cols * RIM, rows * cols * 6);
+    let bitten : bool[] = new bool[cols];
+
+    for (i of 0..cols) {
+        let a : f64 = (i as f64) / (cols as f64) * 2.0 * PI;
+        let r : f64 = rimAt(map, a);
+        let lipSpot = spotAt(a.cos() * (r - 0.01), a.sin() * (r - 0.01));
+        let bite : f64 = read(map, lipSpot, CH_BITE);
+        bitten[i] = bite > 0.5;
+        let round : f64 = lerp(0.115, 0.020, bite);
+        let flat : f64 = r - round;
+        let lip = spotAt(a.cos() * flat, a.sin() * flat);
+        let hi : f64 = HALF + read(map, lip, CH_TOP);
+        let lo : f64 = -HALF - read(map, lip, CH_BOT);
+        for (j of 0..rows + 1) {
+            var q : f64 = 0.0;
+            var y : f64 = 0.0;
+            if (j <= rings) {
+                q = flat * (j as f64) / (rings as f64);
+                y = HALF + read(map, spotAt(a.cos() * q, a.sin() * q), CH_TOP);
+            } else if (j < rings + RIM) {
+                // Un quart de rond, la tranche, un quart de rond.
+                let t : f64 = ((j - rings) as f64) / (RIM as f64);
+                if (t < 0.36) {
+                    let w : f64 = t / 0.36 * PI * 0.5;
+                    q = flat + round * w.sin();
+                    y = hi - round * (1.0 - w.cos());
+                } else if (t < 0.64) {
+                    q = r;
+                    y = lerp(hi - round, lo + round, (t - 0.36) / 0.28);
+                } else {
+                    let w : f64 = (1.0 - t) / 0.36 * PI * 0.5;
+                    q = flat + round * w.sin();
+                    y = lo + round * (1.0 - w.cos());
+                }
+                if (bitten[i]) {
+                    q = q + (noise2(a * 60.0, y * 38.0, 7) - 0.5) * 0.045;
+                }
+            } else {
+                q = flat * ((rows - j) as f64) / (UNDER as f64);
+                y = -HALF - read(map, spotAt(a.cos() * q, a.sin() * q), CH_BOT);
+            }
+            let o : i64 = ((j as i64) * cols + i) * 3;
+            Mem::putRealOf(pos, o, a.cos() * q);
+            Mem::putRealOf(pos, o + 1, y);
+            Mem::putRealOf(pos, o + 2, a.sin() * q);
+        }
+    }
+
+    for (j of 0..rows + 1) {
+        for (i of 0..cols) {
+            var layer : i32 = L_TOP;
+            if (j > rings + RIM / 2) {
+                layer = L_UNDER;
+            }
+            var tint : i32 = 0xFFFFFF;
+            if (j > rings + 2 && j < rings + RIM - 1) {
+                tint = 0xE8C8B4;
+            }
+            corner(mut b, pos, cols, rows, i, j, layer, tint);
+        }
+    }
+    for (j of 0..rows) {
+        for (i of 0..cols) {
+            let e : i32 = (i + 1) % cols;
+            if (j >= rings && j < rings + RIM && bitten[i] && bitten[e]) {
+                let p : i32 = corner(mut b, pos, cols, rows, i, j, L_CRUMB, 0xFFFFFF);
+                let q : i32 = corner(mut b, pos, cols, rows, e, j, L_CRUMB, 0xFFFFFF);
+                let r : i32 = corner(mut b, pos, cols, rows, e, j + 1, L_CRUMB, 0xFFFFFF);
+                let s : i32 = corner(mut b, pos, cols, rows, i, j + 1, L_CRUMB, 0xFFFFFF);
+                b.quad(p, q, r, s);
+            } else {
+                b.quad(j * cols + i, j * cols + e, (j + 1) * cols + e, (j + 1) * cols + i);
+            }
+        }
+    }
+    Mem::release(pos);
+    return b;
+}
+
+fn posAt(pos : i64, cols : i32, i : i32, j : i32) : V3 {
+    let o : i64 = ((j as i64) * cols + (i + cols) % cols) * 3;
+    return v3(Mem::realOf(pos, o), Mem::realOf(pos, o + 1), Mem::realOf(pos, o + 2));
+}
+
+/** Le sommet (`i`, `j`) du balayage, sa normale prise sur ses voisins. */
+fn corner(mut b : MeshBuilder, pos : i64, cols : i32, rows : i32, i : i32, j : i32, layer : i32, tint : i32) : i32 {
+    let p : V3 = posAt(pos, cols, i, j);
+    let l : V3 = posAt(pos, cols, i - 1, j);
+    let r : V3 = posAt(pos, cols, i + 1, j);
+    let u : V3 = posAt(pos, cols, i, (j - 1).max(0));
+    let d : V3 = posAt(pos, cols, i, (j + 1).min(rows));
+    let e : V3 = v3(r.x - l.x, r.y - l.y, r.z - l.z);
+    let f : V3 = v3(d.x - u.x, d.y - u.y, d.z - u.z);
+    var n : V3 = unit(v3(e.y * f.z - e.z * f.y, e.z * f.x - e.x * f.z, e.x * f.y - e.y * f.x));
+    if (j == 0) {
+        n = v3(0.0, 1.0, 0.0);
+    }
+    if (j == rows) {
+        n = v3(0.0, -1.0, 0.0);
+    }
+    var tu : f64 = p.x / MAP_EXT * 0.5 + 0.5;
+    var tv : f64 = p.z / MAP_EXT * 0.5 + 0.5;
+    if (layer == L_CRUMB) {
+        tu = (p.x + p.z) * 0.8;
+        tv = p.y * 1.6 + 0.5;
+    }
+    return b.vertexRaw(RawVertex {
+        pos: Vec3d::make(p.x, p.y, p.z),
+        normal: Vec4d::make(n.x, n.y, n.z, 0.0),
+        uv: Vec2d::make(tu, tv),
+        color: hex(tint),
+        word: layer | (M_COOKIE << 8),
+    });
+}
+
+fn blend(a : i32, b : i32, t : f64) : i32 {
+    let k : f64 = t.max(0.0).min(1.0);
+    let r : f64 = lerp(((a >> 16) & 255) as f64, ((b >> 16) & 255) as f64, k);
+    let g : f64 = lerp(((a >> 8) & 255) as f64, ((b >> 8) & 255) as f64, k);
+    let c : f64 = lerp((a & 255) as f64, (b & 255) as f64, k);
+    return ((r.floorToInt() as i32) << 16) | ((g.floorToInt() as i32) << 8) | (c.floorToInt() as i32);
+}
+
+fn argb(c : i32, a : i32) : i32 {
+    return Image::pack((c >> 16) & 255, (c >> 8) & 255, c & 255, a);
+}
+
+/**
+ * Le biscuit peint à la gouache : la cuisson en aplats, les craquelures et le tour des
+ * pépites au trait. L'alpha vaut 0 sur le chocolat, que le shader fait briller.
+ */
+fn paintCookie(map : i64) : Image {
+    let img = new Image(MAP_N, MAP_N, 3);
+    for (y of 0..MAP_N) {
+        for (x of 0..MAP_N) {
+            let at : i64 = ((y as i64) * MAP_N + x) * CHANNELS;
+            let u : f64 = (x as f64) / (MAP_N as f64);
+            let v : f64 = (y as f64) / (MAP_N as f64);
+            let tone : f64 = Mem::floatOf(map, at + CH_TONE);
+            let cavity : f64 = Mem::floatOf(map, at + CH_CAVITY);
+            let chip : f64 = Mem::floatOf(map, at + CH_CHIP);
+            var c : i32 = blend(0xFFD894, 0xF2B468, smooth(0.30, 0.36, tone));
+            c = blend(c, 0xDB8F4C, smooth(0.52, 0.58, tone));
+            c = blend(c, 0xB86A3C, smooth(0.78, 0.84, tone));
+            c = blend(c, 0x9A5236, smooth(-0.016, -0.026, cavity) * 0.85);
+            c = blend(c, 0xFFE9B4, smooth(0.012, 0.020, cavity) * 0.55 * (1.0 - chip));
+            c = blend(c, 0xFFF9EC, smooth(0.35, 0.6, Mem::floatOf(map, at + CH_SALT)));
+            c = blend(c, 0x3E1D2E, smooth(0.05, 0.25, chip));
+            c = blend(c, 0x6B3A38, smooth(0.72, 0.90, chip));
+            img.put(x, y, L_TOP, argb(c, 255 - ((smooth(0.6, 0.9, chip) * 255.0).floorToInt() as i32)));
+
+            var d : i32 = blend(0xDB8F4C, 0xB86A3C, smooth(0.42, 0.50, noise2(u * 9.0, v * 9.0, 3)));
+            d = blend(d, 0x8A4A34, smooth(-0.010, -0.018, Mem::floatOf(map, at + CH_BOT)));
+            img.put(x, y, L_UNDER, argb(d, 255));
+
+            let hole : f64 = noise2(u * 46.0, v * 46.0, 5) * 0.6 + noise2(u * 110.0, v * 110.0, 6) * 0.4;
+            var e : i32 = blend(0xFFE6A8, 0xF0BC72, smooth(0.48, 0.54, hole));
+            e = blend(e, 0xB9784A, smooth(0.66, 0.70, hole));
+            img.put(x, y, L_CRUMB, argb(e, 255));
+        }
+    }
+    return img;
+}
+
+/** Haut de la nacelle, sous le centre du biscuit, en unités du monde. */
+const DROP : f64 = 1.7;
+
+/** La nacelle et ses cordages ; l'origine est le centre du biscuit, de rayon `r`. */
+fn buildBasket(mut k : Kit, r : f64) : void {
+    let y : f64 = -r - DROP;
+    k.at(0.0, 0.0, 0.0, 0.0, 26);
+    // Un plateau rond, sa balustrade, et la cabine.
+    k.drum(0.0, y - 0.30, 0.0, 1.9, 2.25, 0.30, 16, M_PLAIN, 0xA8627A);
+    k.drum(0.0, y - 0.95, 0.0, 0.7, 1.85, 0.65, 16, M_PLAIN, 0x6E4358);
+    k.box(0.0, y, 0.0, 1.7, 1.0, 1.1, M_WALL, 0xFBEBE4, 0xFBEBE4);
+    k.hip(y + 1.0, 1.7, 1.1, 0.6, 0.2, 0xB4365F);
+    for (i of 0..16) {
+        let a : f64 = (i as f64) / 16.0 * 2.0 * PI;
+        let b : f64 = ((i + 1) as f64) / 16.0 * 2.0 * PI;
+        let p : V3 = v3(a.cos() * 2.15, y, a.sin() * 2.15);
+        let q : V3 = v3(b.cos() * 2.15, y, b.sin() * 2.15);
+        k.box(p.x, y, p.z, 0.06, 0.42, 0.06, M_PLAIN, 0x5A3448, 0x5A3448);
+        k.face(v3(q.x, y + 0.34, q.z), v3(p.x, y + 0.34, p.z), v3(p.x, y + 0.42, p.z), v3(q.x, y + 0.42, q.z), M_PLAIN, 0xF4D9C8);
+        k.ball(p.x * 1.04, y - 0.42, p.z * 1.04, 0.12, M_LAMP, 0xFFD98A);
+    }
+    // Les cordages, du plateau au bord du biscuit, devant et derrière.
+    for (i of 0..9) {
+        let t : f64 = ((i as f64) - 4.0) / 4.0;
+        let a : f64 = -PI * 0.5 + t * 0.78;
+        for (side of 0..2) {
+            let g : f64 = 1.0 - 2.0 * (side as f64);
+            let z : f64 = (4.6 - (t * 2.1) * (t * 2.1)).max(0.02).sqrt() * g;
+            k.rope(v3(t * 2.1, y + 0.4, z), v3(a.cos() * r * 0.99, a.sin() * r * 0.97, 0.10 * r * g), 0.0, 0.028, 0xFFF1DE);
+        }
+    }
+    // Des guirlandes sous la nacelle, et un lest-lanterne.
+    k.rope(v3(0.0, y - 0.9, 0.0), v3(0.0, y - 2.3, 0.0), 0.0, 0.025, 0xFFF1DE);
+    k.ball(0.0, y - 2.4, 0.0, 0.26, M_LAMP, 0xFFD98A);
+    k.bunting(v3(-2.2, y, 0.3), v3(0.0, y - 1.7, 0.0), 0.35, 9);
+    k.bunting(v3(0.0, y - 1.7, 0.0), v3(2.2, y, 0.3), 0.35, 9);
+    // Des lampions autour du biscuit.
+    for (i of 0..30) {
+        let a : f64 = (i as f64) / 30.0 * 2.0 * PI;
+        // Rien ne pend dans la morsure.
+        if (a.cos() * 0.83 + a.sin() * 0.55 < 0.86) {
+            k.ball(a.cos() * r * 1.045, a.sin() * r * 1.045, 0.0, 0.13, M_LAMP, 0xFFE3A6);
+        }
+    }
+}

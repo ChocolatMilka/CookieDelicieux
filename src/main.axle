@@ -1,13 +1,22 @@
 // biscuit — un cookie procédural, dans une vraie fenêtre.
 //
 //   axle build -O 3 && target/biscuit.exe
+//
+// Deux programmes en un, choisis par la ligne de commande :
+//   (rien)     ascii/  le biscuit lancé de rayons, dessiné en caractères
+//   --monde    world/  le biscuit en montgolfière sur un village de dessin animé
 
 use crate::ascii::viewer::runAscii;
+use crate::core::args::hasFlag;
+use crate::world::viewer::runWorld;
 
 use smalt::PlatformError;
 
 fn main() : i32 {
     try {
+        if (hasFlag("--monde")) {
+            return runWorld();
+        }
         return runAscii();
     } catch e : PlatformError {
         println(e.message);

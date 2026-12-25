@@ -1,0 +1,4 @@
+// shaders — les étages du monde animé, compilés, tels que Vulkan les prend.
+//
+// GÉNÉRÉ par tools/build_shaders.sh depuis shaders/world/ : modifier le GLSL et
+// relancer le script, jamais ce fichier.

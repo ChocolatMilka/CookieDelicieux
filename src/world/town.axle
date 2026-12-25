@@ -1,0 +1,365 @@
+// town — le village sur son île : trois terrasses de pierre, des maisons à
+// colombages, des tours, des cerisiers, des passants, et le pont.
+
+use crate::core::noise::hash2;
+use crate::core::noise::noise2;
+use crate::core::vec::V3;
+use crate::core::vec::v3;
+use crate::world::kit::Kit;
+use crate::world::kit::M_ARCH;
+use crate::world::kit::M_LAMP;
+use crate::world::kit::M_LEAF;
+use crate::world::kit::M_LID;
+use crate::world::kit::M_PLAIN;
+use crate::world::kit::M_ROOF;
+use crate::world::kit::M_SMOKE;
+use crate::world::kit::M_STONE;
+use crate::world::kit::M_WALL;
+use crate::world::kit::PI;
+
+const STONE : i32 = 0xB9A6C4;
+const PAVING : i32 = 0xD8C4D2;
+const WOOD : i32 = 0x6E4358;
+
+/** Maisons au plus. */
+const HOUSES : i32 = 170;
+
+/** Combien de fois (`x`, `z`) tient dans la terrasse `t` : 1 est son bord. */
+fn reach(t : i32, x : f64, z : f64) : f64 {
+    if (t == 0) {
+        return ((x / 15.0) * (x / 15.0) + (z / 9.6) * (z / 9.6)).sqrt();
+    }
+    if (t == 1) {
+        return ((x / 10.6) * (x / 10.6) + ((z + 1.0) / 6.2) * ((z + 1.0) / 6.2)).sqrt();
+    }
+    return (((x + 0.6) / 6.0) * ((x + 0.6) / 6.0) + ((z + 1.8) / 3.5) * ((z + 1.8) / 3.5)).sqrt();
+}
+
+/** La hauteur du sol, ou -1 quand le point est trop près d'un bord pour y bâtir. */
+fn ground(x : f64, z : f64) : f64 {
+    var y : f64 = 0.7;
+    let a : f64 = reach(0, x, z);
+    if (a > 0.905) {
+        return -1.0;
+    }
+    let b : f64 = reach(1, x, z);
+    if (b < 0.90) {
+        y = 2.0;
+    } else if (b < 1.10) {
+        return -1.0;
+    }
+    let c : f64 = reach(2, x, z);
+    if (c < 0.84) {
+        y = 3.5;
+    } else if (c < 1.17) {
+        return -1.0;
+    }
+    return y;
+}
+
+fn terrace(mut k : Kit, x : f64, z : f64, a : f64, b : f64, y0 : f64, y1 : f64) : void {
+    let n : i32 = 56;
+    k.at(x, 0.0, z, 0.0, 7);
+    for (i of 0..n) {
+        let p : f64 = (i as f64) / (n as f64) * 2.0 * PI;
+        let q : f64 = ((i + 1) as f64) / (n as f64) * 2.0 * PI;
+        let r : f64 = 0.98 + 0.05 * noise2(p.cos() * 3.0 + 9.0, p.sin() * 3.0 + 9.0, 5);
+        let s : f64 = 0.98 + 0.05 * noise2(q.cos() * 3.0 + 9.0, q.sin() * 3.0 + 9.0, 5);
+        let pa : V3 = v3(p.cos() * a * r, y0, p.sin() * b * r);
+        let qa : V3 = v3(q.cos() * a * s, y0, q.sin() * b * s);
+        k.face(qa, pa, v3(pa.x * 0.985, y1, pa.z * 0.985), v3(qa.x * 0.985, y1, qa.z * 0.985), M_STONE, STONE);
+        // Un muret clair borde la terrasse.
+        k.face(
+            v3(qa.x, y1, qa.z),
+            v3(pa.x, y1, pa.z),
+            v3(pa.x, y1 + 0.16, pa.z),
+            v3(qa.x, y1 + 0.16, qa.z),
+            M_PLAIN,
+            0xE9D6DE
+        );
+        let top : f64 = y1 + 0.02;
+        k.face(v3(qa.x, top, qa.z), v3(pa.x, top, pa.z), v3(0.0, top, 0.0), v3(0.0, top, 0.0), M_LID, PAVING);
+    }
+}
+
+fn roofColor(h : f64) : i32 {
+    if (h < 0.24) { return 0x3D4FB4; }
+    if (h < 0.42) { return 0x2D93A6; }
+    if (h < 0.62) { return 0xB4365F; }
+    if (h < 0.78) { return 0x6A46A8; }
+    if (h < 0.90) { return 0x2C3C8E; }
+    return 0xE0705A;
+}
+
+fn wallColor(h : f64) : i32 {
+    if (h < 0.30) { return 0xFBEBE4; }
+    if (h < 0.50) { return 0xF6D9D8; }
+    if (h < 0.68) { return 0xFCEBC8; }
+    if (h < 0.86) { return 0xE3D2F4; }
+    return 0xF4C3AE;
+}
+
+/** Les bouffées d'une cheminée ; laisse le repère à sa bouche. */
+fn puffs(mut k : Kit, x : f64, y : f64, z : f64) : void {
+    if (k.flat) {
+        return;
+    }
+    k.move(v3(x, y, z), 0);
+    for (i of 0..11) {
+        k.move(v3(0.0, 0.0, 0.0), i * 3);
+        k.ball(0.0, 0.0, 0.0, 0.25, M_SMOKE, 0xFFFFFF);
+    }
+}
+
+/** Une maison dans le repère courant ; `r` tire ses variantes. */
+fn house(mut k : Kit, r : i64) : void {
+    let w : f64 = 1.35 + hash2(r, 3, 11) * 0.65;
+    let d : f64 = 1.35 + hash2(r, 5, 11) * 0.55;
+    let floors : f64 = (1.6 + hash2(r, 7, 11) * 1.9).floor();
+    let base : f64 = 0.35;
+    let h : f64 = floors * 1.05;
+    let roof : i32 = roofColor(hash2(r, 13, 11));
+    let wall : i32 = wallColor(hash2(r, 17, 11));
+    let kind : f64 = hash2(r, 19, 11);
+    k.box(0.0, -0.6, 0.0, w + 0.08, 0.6 + base, d + 0.08, M_STONE, STONE, STONE);
+    if (kind < 0.72) {
+        // Le haut déborde sur la rue, comme il se doit.
+        var top : f64 = base;
+        var ww : f64 = w;
+        if (floors > 1.5) {
+            k.box(0.0, base, 0.0, w, 1.05, d, M_WALL, wall, wall);
+            ww = w + 0.24;
+            k.box(0.0, base + 1.05, 0.0, ww, h - 1.05, d + 0.24, M_WALL, wall, wall);
+            top = base + h;
+        } else {
+            k.box(0.0, base, 0.0, w, h, d, M_WALL, wall, wall);
+            top = base + h;
+        }
+        let rh : f64 = ww * (0.62 + hash2(r, 23, 11) * 0.28);
+        k.gable(top, ww, d + 0.24, rh, roof, wall);
+        k.ball(0.0, top + rh * 0.34, d * 0.5 + 0.08, 0.13, M_LAMP, 0xFFD98A);
+        // Cheminée et fumée.
+        let cx : f64 = ww * 0.24;
+        k.box(cx, top + rh * 0.35, -d * 0.18, 0.26, rh * 0.62, 0.26, M_STONE, 0xC98A92, 0x5A3448);
+        if (hash2(r, 29, 11) < 0.22) {
+            puffs(mut k, cx, top + rh * 1.0, -d * 0.18);
+        }
+    } else if (kind < 0.88) {
+        // Une tour carrée, son toit pointu et son fanion.
+        let t : f64 = h + 1.5;
+        k.box(0.0, base, 0.0, w * 0.82, t, w * 0.82, M_WALL, wall, wall);
+        k.box(0.0, base + t, 0.0, w * 1.0, 0.16, w * 1.0, M_PLAIN, WOOD, WOOD);
+        k.hip(base + t + 0.16, w * 0.82, w * 0.82, 1.7, 0.22, roof);
+        k.flag(0.0, base + t + 1.75, 0.0, 0.75, 0xE2506A);
+    } else {
+        // Une tourelle ronde.
+        let t : f64 = h + 0.7;
+        k.drum(0.0, base, 0.0, w * 0.50, w * 0.46, t, 10, M_WALL, wall);
+        k.drum(0.0, base + t, 0.0, w * 0.68, 0.03, 1.5, 10, M_ROOF, roof);
+        k.ball(0.0, base + t + 1.55, 0.0, 0.10, M_LAMP, 0xFFD98A);
+    }
+}
+
+/** Un belvédère : quatre poteaux, un plancher, un grand toit. */
+fn belvedere(mut k : Kit, h : f64, roof : i32) : void {
+    k.box(0.0, -0.4, 0.0, 1.5, 0.4 + h * 0.55, 1.5, M_STONE, STONE, PAVING);
+    let y : f64 = h * 0.55;
+    for (i of 0..4) {
+        let sx : f64 = ((i % 2) as f64) * 1.2 - 0.6;
+        let sz : f64 = ((i / 2) as f64) * 1.2 - 0.6;
+        k.box(sx, y, sz, 0.12, h * 0.45, 0.12, M_PLAIN, WOOD, WOOD);
+    }
+    k.box(0.0, y, 0.72, 1.5, 0.32, 0.05, M_PLAIN, 0xA8627A, 0xA8627A);
+    k.box(0.0, y, -0.72, 1.5, 0.32, 0.05, M_PLAIN, 0xA8627A, 0xA8627A);
+    k.ball(0.0, y + h * 0.28, 0.0, 0.22, M_LAMP, 0xFFD98A);
+    k.hip(y + h * 0.45, 1.5, 1.5, 1.15, 0.38, roof);
+    k.flag(0.0, y + h * 0.45 + 1.05, 0.0, 0.95, 0xE2506A);
+}
+
+/** La tour de l'horloge, au sommet du village. */
+fn clockTower(mut k : Kit) : void {
+    k.box(0.0, -0.5, 0.0, 2.0, 1.4, 2.0, M_STONE, STONE, PAVING);
+    k.box(0.0, 0.9, 0.0, 1.6, 4.2, 1.6, M_WALL, 0xFBEBE4, 0xFBEBE4);
+    k.box(0.0, 5.1, 0.0, 1.95, 1.5, 1.95, M_PLAIN, 0xE3D2F4, WOOD);
+    for (i of 0..4) {
+        let a : f64 = (i as f64) * PI * 0.5;
+        let ox : f64 = a.sin() * 0.99;
+        let oz : f64 = a.cos() * 0.99;
+        // Un cadran lumineux par côté, aiguilles comprises.
+        let ux : f64 = a.cos();
+        let uz : f64 = -a.sin();
+        for (j of 0..12) {
+            let p : f64 = (j as f64) / 12.0 * 2.0 * PI;
+            let q : f64 = ((j + 1) as f64) / 12.0 * 2.0 * PI;
+            k.face(
+                v3(ox, 5.85, oz),
+                v3(ox + ux * p.cos() * 0.58, 5.85 + p.sin() * 0.58, oz + uz * p.cos() * 0.58),
+                v3(ox + ux * q.cos() * 0.58, 5.85 + q.sin() * 0.58, oz + uz * q.cos() * 0.58),
+                v3(ox, 5.85, oz),
+                M_LAMP,
+                0xFFE3A6
+            );
+        }
+        let hx : f64 = a.sin() * 1.03;
+        let hz : f64 = a.cos() * 1.03;
+        k.face(v3(hx - ux * 0.04, 5.85, hz - uz * 0.04), v3(hx + ux * 0.04, 5.85, hz + uz * 0.04), v3(hx + ux * 0.04, 6.32, hz + uz * 0.04), v3(hx - ux * 0.04, 6.32, hz - uz * 0.04), M_PLAIN, 0x3A2148);
+        k.face(v3(hx, 5.81, hz), v3(hx + ux * 0.34, 5.66, hz + uz * 0.34), v3(hx + ux * 0.34, 5.74, hz + uz * 0.34), v3(hx, 5.89, hz), M_PLAIN, 0x3A2148);
+    }
+    k.hip(6.6, 1.95, 1.95, 2.6, 0.25, 0x3D4FB4);
+    k.flag(0.0, 9.1, 0.0, 1.1, 0xF4B34F);
+}
+
+/** Un cerisier. */
+fn tree(mut k : Kit, r : i64, size : f64) : void {
+    k.drum(0.0, -0.2, 0.0, 0.13 * size, 0.08 * size, 1.2 * size, 6, M_PLAIN, 0x5A3448);
+    for (i of 0..6) {
+        let a : f64 = (i as f64) * 1.05 + hash2(r, 31, 12) * 6.0;
+        var q : f64 = 0.52 * size;
+        if (i == 0) { q = 0.0; }
+        k.ball(
+            a.cos() * q,
+            (1.35 + hash2(r, i as i64, 13) * 0.45) * size,
+            a.sin() * q,
+            (0.42 + hash2(r, i as i64, 14) * 0.20) * size,
+            M_LEAF,
+            0xF2A3C4
+        );
+    }
+}
+
+fn person(mut k : Kit, r : i64) : void {
+    var c : i32 = 0xE2506A;
+    let h : f64 = hash2(r, 41, 15);
+    if (h < 0.75) { c = 0x3F78C2; }
+    if (h < 0.5) { c = 0xF4B34F; }
+    if (h < 0.25) { c = 0x7A4AA0; }
+    k.drum(0.0, 0.0, 0.0, 0.10, 0.05, 0.27, 5, M_PLAIN, c);
+    k.ball(0.0, 0.33, 0.0, 0.065, M_PLAIN, 0xFFD9C0);
+}
+
+fn lamppost(mut k : Kit) : void {
+    k.box(0.0, 0.0, 0.0, 0.07, 1.0, 0.07, M_PLAIN, 0x4A2E4E, 0x4A2E4E);
+    k.ball(0.0, 1.10, 0.0, 0.15, M_LAMP, 0xFFD98A);
+}
+
+/** Le pont, de l'île vers la droite de l'image : arches, parapets, réverbères, fanions. */
+fn bridge(mut k : Kit) : void {
+    let n : i32 = 11;
+    for (i of 0..n) {
+        let p : V3 = bridgeAt(i as f64 / (n as f64));
+        let q : V3 = bridgeAt((i + 1) as f64 / (n as f64));
+        let dx : f64 = q.x - p.x;
+        let dz : f64 = q.z - p.z;
+        let l : f64 = (dx * dx + dz * dz).sqrt();
+        let nx : f64 = -dz / l * 0.75;
+        let nz : f64 = dx / l * 0.75;
+        k.at(0.0, 0.0, 0.0, 0.0, 3 + i);
+        let deck : f64 = 1.75;
+        k.face(v3(p.x + nx, -0.4, p.z + nz), v3(q.x + nx, -0.4, q.z + nz), v3(q.x + nx, deck, q.z + nz), v3(p.x + nx, deck, p.z + nz), M_ARCH, STONE);
+        k.face(v3(q.x - nx, -0.4, q.z - nz), v3(p.x - nx, -0.4, p.z - nz), v3(p.x - nx, deck, p.z - nz), v3(q.x - nx, deck, q.z - nz), M_ARCH, STONE);
+        k.face(v3(p.x + nx, deck, p.z + nz), v3(q.x + nx, deck, q.z + nz), v3(q.x - nx, deck, q.z - nz), v3(p.x - nx, deck, p.z - nz), M_PLAIN, PAVING);
+        for (side of 0..2) {
+            let g : f64 = 1.0 - 2.0 * (side as f64);
+            k.face(v3(p.x + nx * g, deck, p.z + nz * g), v3(q.x + nx * g, deck, q.z + nz * g), v3(q.x + nx * g, deck + 0.34, q.z + nz * g), v3(p.x + nx * g, deck + 0.34, p.z + nz * g), M_STONE, 0xE0CDD8);
+        }
+        // Une pile sous chaque retombée.
+        k.at(p.x, 0.0, p.z, 0.0, i);
+        k.drum(0.0, -0.5, 0.0, 0.95, 0.80, 1.3, 8, M_STONE, STONE);
+        k.at(p.x + nx * 0.86, deck, p.z + nz * 0.86, 0.0, i);
+        lamppost(mut k);
+        k.at(0.0, 0.0, 0.0, 0.0, 0);
+        k.bunting(v3(p.x + nx, deck + 1.05, p.z + nz), v3(q.x + nx, deck + 1.05, q.z + nz), 0.22, 6);
+        for (j of 0..3) {
+            let r : i64 = (i * 7 + j) as i64;
+            let t : f64 = hash2(r, 3, 77);
+            let o : f64 = hash2(r, 5, 77) - 0.5;
+            k.at(p.x + dx * t + nx * o, deck, p.z + dz * t + nz * o, 0.0, 0);
+            person(mut k, r + 300);
+        }
+    }
+}
+
+/** L'axe du pont, `t` de 0 (l'île) à 1. */
+fn bridgeAt(t : f64) : V3 {
+    return v3(13.6 + 24.0 * t, 0.0, 3.4 + 7.5 * t * t + 1.2 * (t * PI).sin());
+}
+
+/** Tout le village ; répond le nombre de maisons. */
+fn buildTown(mut k : Kit) : i32 {
+    terrace(mut k, 0.0, 0.0, 15.0, 9.6, -0.6, 0.7);
+    terrace(mut k, 0.0, -1.0, 10.6, 6.2, 0.6, 2.0);
+    terrace(mut k, -0.6, -1.8, 6.0, 3.5, 1.9, 3.5);
+
+    k.at(-0.6, 3.5, -2.2, 0.10, 21);
+    clockTower(mut k);
+    k.at(-13.0, 0.7, 1.0, 0.2, 4);
+    belvedere(mut k, 4.6, 0x2D93A6);
+    k.at(-6.9, 2.0, 2.9, 0.1, 5);
+    belvedere(mut k, 4.4, 0x3D4FB4);
+    k.at(8.4, 2.0, 0.6, -0.2, 6);
+    belvedere(mut k, 5.0, 0x2D93A6);
+
+    let px : f64[] = new f64[HOUSES];
+    let pz : f64[] = new f64[HOUSES];
+    px[0] = -0.6;
+    pz[0] = -2.2;
+    px[1] = -13.0;
+    pz[1] = 1.0;
+    px[2] = -6.9;
+    pz[2] = 2.9;
+    px[3] = 8.4;
+    pz[3] = 0.6;
+    var n : i32 = 4;
+    var t : i64 = 0;
+    while (t < 6000 && n < HOUSES) {
+        let x : f64 = hash2(t, 1, 201) * 30.0 - 15.0;
+        let z : f64 = hash2(t, 2, 201) * 19.2 - 9.6;
+        let y : f64 = ground(x, z);
+        var ok : bool = y > 0.0;
+        for (i of 0..n) {
+            let dx : f64 = x - px[i];
+            let dz : f64 = z - pz[i];
+            if (dx * dx + dz * dz < 2.75) {
+                ok = false;
+            }
+        }
+        if (ok) {
+            px[n] = x;
+            pz[n] = z;
+            k.at(x, y, z, (hash2(t, 3, 201) - 0.5) * 1.3, (hash2(t, 4, 201) * 31.0).floorToInt() as i32);
+            // Au bord du quai, quelques arbres à la place des maisons.
+            if (hash2(t, 5, 201) < 0.13) {
+                tree(mut k, t, 1.25 + hash2(t, 6, 201) * 0.5);
+            } else {
+                house(mut k, t);
+            }
+            n = n + 1;
+        }
+        t = t + 1;
+    }
+
+    // Le tour du quai : réverbères, promeneurs, cerisiers.
+    for (i of 0..34) {
+        let a : f64 = (i as f64) / 34.0 * 2.0 * PI;
+        k.at(a.cos() * 14.1, 0.72, a.sin() * 8.9, 0.0, i);
+        if (i % 5 == 2) {
+            tree(mut k, 900 + (i as i64), 1.35);
+        } else {
+            lamppost(mut k);
+        }
+    }
+    for (i of 0..150) {
+        let r : i64 = i as i64;
+        let a : f64 = hash2(r, 1, 303) * 2.0 * PI;
+        let q : f64 = 0.90 + hash2(r, 2, 303) * 0.045;
+        k.at(a.cos() * 15.0 * q, 0.72, a.sin() * 9.6 * q, 0.0, 0);
+        person(mut k, r);
+    }
+    // Des fanions d'une tour à l'autre.
+    k.at(0.0, 0.0, 0.0, 0.0, 0);
+    k.bunting(v3(-0.6, 10.0, -1.2), v3(-6.9, 7.1, 2.9), 1.0, 16);
+    k.bunting(v3(-0.6, 10.0, -1.2), v3(8.4, 7.7, 0.6), 1.2, 20);
+    k.bunting(v3(-6.9, 6.6, 2.9), v3(-13.0, 5.4, 1.0), 0.7, 14);
+    bridge(mut k);
+    return n;
+}

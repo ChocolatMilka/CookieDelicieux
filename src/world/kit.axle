@@ -1,0 +1,277 @@
+// kit — la boîte à outils du décor : des faces, des boîtes, des toits, des boules.
+//
+// Chaque sommet porte une matière, une graine et la taille de sa face : c'est avec
+// cela que shaders/world/toon.frag dessine fenêtres, tuiles et pierres. Sans carte
+// graphique ces shaders ne tournent pas ; `flat` range alors la couleur dans la
+// coordonnée de texture, lue dans `palette()`.
+
+use crate::core::vec::V3;
+use crate::core::vec::unit;
+use crate::core::vec::v3;
+
+use calx::{Vec2d, Vec3d, Vec4d};
+use smalt::{Image, MeshBuilder, RawVertex};
+
+// Les matières ; les mêmes numéros que dans shaders/world/common.glsl.
+const M_PLAIN : i32 = 0;
+const M_WALL : i32 = 1;
+const M_ROOF : i32 = 2;
+const M_STONE : i32 = 3;
+const M_LEAF : i32 = 4;
+const M_SEA : i32 = 5;
+const M_COOKIE : i32 = 6;
+const M_ROCK : i32 = 7;
+const M_SAIL : i32 = 8;
+const M_LAMP : i32 = 9;
+const M_SMOKE : i32 = 10;
+const M_PETAL : i32 = 11;
+const M_FLAG : i32 = 12;
+const M_BIRD : i32 = 13;
+const M_ARCH : i32 = 14;
+/** Un aplat sans contour : les dessus faits de triangles, qu'on ne veut pas voir. */
+const M_LID : i32 = 15;
+
+const PI : f64 = 3.14159265358979;
+
+/** `0xRRGGBB` en couleur de sommet. */
+fn hex(c : i32) : i32 {
+    return MeshBuilder::rgba((c >> 16) & 255, (c >> 8) & 255, c & 255, 255);
+}
+
+/** Toutes les couleurs en 5-6-5, un texel chacune : la palette du rendu sans carte graphique. */
+fn palette() : Image {
+    let img = new Image(256, 256, 1);
+    for (y of 0..256) {
+        for (x of 0..256) {
+            let i : i32 = y * 256 + x;
+            img.put(
+                x,
+                y,
+                0,
+                Image::pack((i >> 11) * 255 / 31, ((i >> 5) & 63) * 255 / 63, (i & 31) * 255 / 31, 255)
+            );
+        }
+    }
+    return img;
+}
+
+/** Un maillage en construction, et le repère dans lequel on y pose les choses. */
+class Kit {
+    pub mesh : MeshBuilder;
+    pub flat : bool;
+    ox   : f64 = 0.0;
+    oy   : f64 = 0.0;
+    oz   : f64 = 0.0;
+    c    : f64 = 1.0;
+    s    : f64 = 0.0;
+    seed : i32 = 0;
+
+    constructor(flat : bool) {
+        self.mesh = new MeshBuilder(4096, 8192);
+        self.flat = flat;
+    }
+
+    /** Pose le repère en (`x`, `y`, `z`), tourné de `yaw` ; `seed` (0..31) varie le dessin. */
+    pub fn at(mut self, x : f64, y : f64, z : f64, yaw : f64, seed : i32) : void {
+        self.ox = x;
+        self.oy = y;
+        self.oz = z;
+        self.c = yaw.cos();
+        self.s = yaw.sin();
+        self.seed = seed & 31;
+    }
+
+    /** Avance l'origine du repère de `p`, et le remet droit. */
+    pub fn move(mut self, p : V3, seed : i32) : void {
+        self.at(
+            self.ox + p.x * self.c + p.z * self.s,
+            self.oy + p.y,
+            self.oz + p.z * self.c - p.x * self.s,
+            0.0,
+            seed
+        );
+    }
+
+    /** Un sommet du repère ; `w` et `h` sont la taille de sa face. */
+    pub fn put(mut self, p : V3, n : V3, u : f64, v : f64, mat : i32, color : i32, w : f64, h : f64) : i32 {
+        let sw : i32 = (w * 8.0 + 0.5).floorToInt() as i32;
+        let sh : i32 = (h * 8.0 + 0.5).floorToInt() as i32;
+        var tu : f64 = u;
+        var tv : f64 = v;
+        if (self.flat && mat != M_COOKIE) {
+            let i : i32 = (((color >> 19) & 31) << 11) | (((color >> 10) & 63) << 5) | ((color >> 3) & 31);
+            tu = (((i & 255) as f64) + 0.5) / 256.0;
+            tv = (((i >> 8) as f64) + 0.5) / 256.0;
+        }
+        return self.mesh.vertexRaw(RawVertex {
+            pos: Vec3d::make(
+                self.ox + p.x * self.c + p.z * self.s,
+                self.oy + p.y,
+                self.oz + p.z * self.c - p.x * self.s
+            ),
+            normal: Vec4d::make(n.x * self.c + n.z * self.s, n.y, n.z * self.c - n.x * self.s, 0.0),
+            uv: Vec2d::make(tu, tv),
+            color: hex(color),
+            word: (mat << 8) | (self.seed << 13) | (sw.max(1).min(127) << 18) | (sh.max(1).min(63) << 25),
+        });
+    }
+
+    /** Un quadrilatère, vu de face : bas gauche, bas droite, haut droite, haut gauche. */
+    pub fn face(mut self, a : V3, b : V3, c : V3, d : V3, mat : i32, color : i32) : void {
+        let e : V3 = v3(b.x - a.x, b.y - a.y, b.z - a.z);
+        let f : V3 = v3(d.x - a.x, d.y - a.y, d.z - a.z);
+        let n : V3 = unit(v3(e.y * f.z - e.z * f.y, e.z * f.x - e.x * f.z, e.x * f.y - e.y * f.x));
+        let w : f64 = (e.x * e.x + e.y * e.y + e.z * e.z).sqrt();
+        let h : f64 = (f.x * f.x + f.y * f.y + f.z * f.z).sqrt();
+        let i : i32 = self.put(a, n, 0.0, 0.0, mat, color, w, h);
+        let j : i32 = self.put(b, n, 1.0, 0.0, mat, color, w, h);
+        let k : i32 = self.put(c, n, 1.0, 1.0, mat, color, w, h);
+        let l : i32 = self.put(d, n, 0.0, 1.0, mat, color, w, h);
+        self.mesh.quad(i, j, k, l);
+    }
+
+    /** Une boîte posée sur `y`, de côtés `w`, `h`, `d` ; le dessus peut avoir sa couleur. */
+    pub fn box(mut self, x : f64, y : f64, z : f64, w : f64, h : f64, d : f64, mat : i32, color : i32, lid : i32) : void {
+        let x0 : f64 = x - w * 0.5;
+        let x1 : f64 = x + w * 0.5;
+        let z0 : f64 = z - d * 0.5;
+        let z1 : f64 = z + d * 0.5;
+        let t : f64 = y + h;
+        self.face(v3(x0, y, z1), v3(x1, y, z1), v3(x1, t, z1), v3(x0, t, z1), mat, color);
+        self.face(v3(x1, y, z1), v3(x1, y, z0), v3(x1, t, z0), v3(x1, t, z1), mat, color);
+        self.face(v3(x1, y, z0), v3(x0, y, z0), v3(x0, t, z0), v3(x1, t, z0), mat, color);
+        self.face(v3(x0, y, z0), v3(x0, y, z1), v3(x0, t, z1), v3(x0, t, z0), mat, color);
+        self.face(v3(x0, t, z1), v3(x1, t, z1), v3(x1, t, z0), v3(x0, t, z0), M_PLAIN, lid);
+    }
+
+    /** Un tronc de cône à `n` pans, de rayon `r0` en bas et `r1` en haut, avec son couvercle. */
+    pub fn drum(mut self, x : f64, y : f64, z : f64, r0 : f64, r1 : f64, h : f64, n : i32, mat : i32, color : i32) : void {
+        for (i of 0..n) {
+            let a : f64 = ((i as f64) + 0.5) / (n as f64) * 2.0 * PI;
+            let b : f64 = ((i as f64) + 1.5) / (n as f64) * 2.0 * PI;
+            self.face(
+                v3(x + b.cos() * r0, y, z + b.sin() * r0),
+                v3(x + a.cos() * r0, y, z + a.sin() * r0),
+                v3(x + a.cos() * r1, y + h, z + a.sin() * r1),
+                v3(x + b.cos() * r1, y + h, z + b.sin() * r1),
+                mat,
+                color
+            );
+            if (r1 > 0.05) {
+                self.face(
+                    v3(x + b.cos() * r1, y + h, z + b.sin() * r1),
+                    v3(x + a.cos() * r1, y + h, z + a.sin() * r1),
+                    v3(x, y + h + 0.001, z),
+                    v3(x, y + h + 0.001, z),
+                    M_LID,
+                    color
+                );
+            }
+        }
+    }
+
+    /** Un toit à deux pentes sur un corps `w` x `d`, faîtage d'avant en arrière. */
+    pub fn gable(mut self, y : f64, w : f64, d : f64, h : f64, roof : i32, wall : i32) : void {
+        let o : f64 = 0.17;
+        let e : f64 = w * 0.5 + o;
+        let ye : f64 = y - o * h / (w * 0.5);
+        let zf : f64 = d * 0.5 + o;
+        let t : f64 = 0.10;
+        let top : f64 = y + h;
+        self.face(v3(-w * 0.5, y, d * 0.5), v3(w * 0.5, y, d * 0.5), v3(0.0, top, d * 0.5), v3(0.0, top, d * 0.5), M_PLAIN, wall);
+        self.face(v3(w * 0.5, y, -d * 0.5), v3(-w * 0.5, y, -d * 0.5), v3(0.0, top, -d * 0.5), v3(0.0, top, -d * 0.5), M_PLAIN, wall);
+        self.face(v3(e, ye, zf), v3(e, ye, -zf), v3(0.0, top, -zf), v3(0.0, top, zf), M_ROOF, roof);
+        self.face(v3(-e, ye, -zf), v3(-e, ye, zf), v3(0.0, top, zf), v3(0.0, top, -zf), M_ROOF, roof);
+        // Les planches de rive donnent au toit son épaisseur.
+        for (k of 0..2) {
+            let z : f64 = zf * (1.0 - 2.0 * (k as f64));
+            self.face(v3(-e, ye - t, z), v3(0.0, top - t, z), v3(0.0, top, z), v3(-e, ye, z), M_PLAIN, 0x4A2E4E);
+            self.face(v3(0.0, top - t, z), v3(e, ye - t, z), v3(e, ye, z), v3(0.0, top, z), M_PLAIN, 0x4A2E4E);
+        }
+    }
+
+    /** Un toit pointu à quatre pans, débordant de `o`. */
+    pub fn hip(mut self, y : f64, w : f64, d : f64, h : f64, o : f64, roof : i32) : void {
+        let a : f64 = w * 0.5 + o;
+        let b : f64 = d * 0.5 + o;
+        let p : V3 = v3(0.0, y + h, 0.0);
+        self.face(v3(-a, y, b), v3(a, y, b), p, p, M_ROOF, roof);
+        self.face(v3(a, y, b), v3(a, y, -b), p, p, M_ROOF, roof);
+        self.face(v3(a, y, -b), v3(-a, y, -b), p, p, M_ROOF, roof);
+        self.face(v3(-a, y, -b), v3(-a, y, b), p, p, M_ROOF, roof);
+        self.face(v3(-a, y, -b), v3(a, y, -b), v3(a, y, b), v3(-a, y, b), M_PLAIN, 0x4A2E4E);
+    }
+
+    /** Une boule : feuillage, fumée, lanterne. */
+    pub fn ball(mut self, x : f64, y : f64, z : f64, r : f64, mat : i32, color : i32) : void {
+        let rows : i32 = 6;
+        let cols : i32 = 9;
+        let first : i32 = self.mesh.vertices();
+        for (j of 0..rows + 1) {
+            let a : f64 = (j as f64) / (rows as f64) * PI;
+            for (i of 0..cols + 1) {
+                let b : f64 = (i as f64) / (cols as f64) * 2.0 * PI;
+                let n : V3 = v3(a.sin() * b.cos(), a.cos(), a.sin() * b.sin());
+                self.put(v3(x + n.x * r, y + n.y * r, z + n.z * r), n, 0.5, 0.5, mat, color, 1.0, 1.0);
+            }
+        }
+        for (j of 0..rows) {
+            for (i of 0..cols) {
+                let p : i32 = first + j * (cols + 1) + i;
+                self.mesh.quad(p, p + 1, p + cols + 2, p + cols + 1);
+            }
+        }
+    }
+
+    /** Une corde tendue de `a` à `b`, qui pend de `sag`. */
+    pub fn rope(mut self, a : V3, b : V3, sag : f64, r : f64, color : i32) : void {
+        let n : i32 = 14;
+        for (i of 0..n) {
+            let p : V3 = hang(a, b, sag, (i as f64) / (n as f64));
+            let q : V3 = hang(a, b, sag, ((i + 1) as f64) / (n as f64));
+            self.face(v3(p.x, p.y - r, p.z), v3(q.x, q.y - r, q.z), v3(q.x, q.y + r, q.z), v3(p.x, p.y + r, p.z), M_PLAIN, color);
+            self.face(v3(p.x, p.y, p.z + r), v3(q.x, q.y, q.z + r), v3(q.x, q.y, q.z - r), v3(p.x, p.y, p.z - r), M_PLAIN, color);
+        }
+    }
+
+    /** Une corde de fanions entre `a` et `b`. */
+    pub fn bunting(mut self, a : V3, b : V3, sag : f64, n : i32) : void {
+        self.rope(a, b, sag, 0.02, 0xF6E6D6);
+        for (i of 0..n) {
+            let t : f64 = ((i as f64) + 0.5) / (n as f64);
+            let p : V3 = hang(a, b, sag, t - 0.32 / (n as f64));
+            let q : V3 = hang(a, b, sag, t + 0.32 / (n as f64));
+            let m : V3 = v3((p.x + q.x) * 0.5, (p.y + q.y) * 0.5 - 0.42, (p.z + q.z) * 0.5);
+            var c : i32 = 0xFFF1DE;
+            if (i % 4 == 1) { c = 0xE2506A; }
+            if (i % 4 == 2) { c = 0x4FA9C9; }
+            if (i % 4 == 3) { c = 0xF4B34F; }
+            self.face(p, m, m, q, M_PLAIN, c);
+        }
+    }
+
+    /** Un drapeau au sommet d'un mât posé en (`x`, `y`, `z`). */
+    pub fn flag(mut self, x : f64, y : f64, z : f64, h : f64, color : i32) : void {
+        self.box(x, y, z, 0.05, h, 0.05, M_PLAIN, 0x5A3A50, 0x5A3A50);
+        let t : f64 = y + h;
+        let n : V3 = v3(0.0, 0.0, 1.0);
+        for (i of 0..4) {
+            let u0 : f64 = (i as f64) / 4.0;
+            let u1 : f64 = ((i + 1) as f64) / 4.0;
+            let a : i32 = self.put(v3(x + u0 * 0.8, t - 0.42, z), n, u0, 0.0, M_FLAG, color, 1.0, 1.0);
+            let b : i32 = self.put(v3(x + u1 * 0.8, t - 0.42, z), n, u1, 0.0, M_FLAG, color, 1.0, 1.0);
+            let c : i32 = self.put(v3(x + u1 * 0.8, t, z), n, u1, 1.0, M_FLAG, color, 1.0, 1.0);
+            let d : i32 = self.put(v3(x + u0 * 0.8, t, z), n, u0, 1.0, M_FLAG, color, 1.0, 1.0);
+            self.mesh.quad(a, b, c, d);
+        }
+    }
+}
+
+/** Le point `t` (0..1) d'une corde de `a` à `b`. */
+fn hang(a : V3, b : V3, sag : f64, t : f64) : V3 {
+    return v3(
+        a.x + (b.x - a.x) * t,
+        a.y + (b.y - a.y) * t - sag * 4.0 * t * (1.0 - t),
+        a.z + (b.z - a.z) * t
+    );
+}

@@ -1,0 +1,468 @@
+// viewer — le monde animé : la fenêtre, la caméra, ce qui bouge, la boucle.
+//
+// Le rendu est celui de smalt (`Renderer`) : Vulkan avec nos shaders, ou son
+// rastériseur logiciel quand il n'y a pas de carte graphique — plus simple, sans
+// contours, ni ciel peint, ni lueur.
+
+use std::numeric::math;
+
+use crate::cookie::dough::CHANNELS;
+use crate::cookie::dough::CHIP_MAX;
+use crate::cookie::dough::CHIP_STRIDE;
+use crate::cookie::dough::MAP_N;
+use crate::cookie::dough::bake;
+use crate::core::args::after;
+use crate::core::args::hasFlag;
+use crate::core::args::numAfter;
+use crate::core::vec::V3;
+use crate::world::balloon::buildBasket;
+use crate::world::balloon::buildCookie;
+use crate::world::balloon::paintCookie;
+use crate::world::fleet::buildBird;
+use crate::world::fleet::buildGondola;
+use crate::world::fleet::buildSailboat;
+use crate::world::fleet::buildSteamer;
+use crate::world::kit::Kit;
+use crate::world::kit::PI;
+use crate::world::kit::hang;
+use crate::world::kit::palette;
+use crate::world::nature::buildCliffs;
+use crate::world::nature::buildPetals;
+use crate::world::nature::buildSea;
+use crate::world::nature::cableA;
+use crate::world::nature::cableB;
+use crate::world::nature::cableC;
+use crate::world::shaders::Shaders;
+use crate::world::themes::Mood;
+use crate::world::themes::THEMES;
+use crate::world::themes::T_LIGHT;
+use crate::world::themes::T_SHADE;
+use crate::world::themes::T_SKY;
+use crate::world::themes::themeName;
+use crate::world::themes::themeOf;
+use crate::world::town::buildTown;
+
+use calx::{Mat4d, Vec3d, Vec4d};
+use smalt::{
+    Backend, BitmapFont, Bmp, Camera, Clock, Color, DirectionalLight, EventKind, Events, Face, Frame,
+    FramePacer, FramePixels, Image, Material, Mem, MeshHandle, MouseButton, Platform, PlatformError,
+    Rect, Renderer, RendererDesc, SamplerDesc, Scancode, Scene, ShaderDesc, ShaderHandle, ShaderKind,
+    TextureHandle, WindowDesc
+};
+
+const WORLD_VIEW_W : i32 = 1440;
+const WORLD_VIEW_H : i32 = 810;
+
+const WORLD_START_YAW : f64 = 0.0;
+const WORLD_START_PITCH : f64 = 0.115;
+const WORLD_START_DIST : f64 = 45.0;
+
+/** Rayon du biscuit, et où il flotte. */
+const COOKIE_R : f64 = 6.2;
+const COOKIE_X : f64 = 1.5;
+const COOKIE_Y : f64 = 19.6;
+const COOKIE_Z : f64 = -7.0;
+
+/** L'instant que montre `--snap`, en secondes, sauf `--instant`. */
+const SNAP_TIME : f64 = 14.0;
+
+/** Une chose du décor, dessinée à l'endroit et, renversée, dans l'eau. */
+fn place(mut scene : Scene, mesh : MeshHandle, tex : TextureHandle, mat : Material, model : Mat4d, phase : f64, rate : f64, gpu : bool) : void {
+    if (gpu) {
+        scene.setDrawUser(Vec4d::make(1.0, phase, rate, 0.0));
+        scene.add(mesh, tex, mat, Mat4d::scaling(Vec3d::make(1.0, -1.0, 1.0)).times(model));
+    }
+    scene.setDrawUser(Vec4d::make(0.0, phase, rate, 0.0));
+    scene.add(mesh, tex, mat, model);
+}
+
+fn shift(x : f64, y : f64, z : f64) : Mat4d {
+    return Mat4d::translation(Vec3d::make(x, y, z));
+}
+
+/** Un bateau sur une ellipse, qui tangue ; `t` est son angle, `way` son sens (1 ou -1). */
+fn afloat(cx : f64, cz : f64, a : f64, b : f64, t : f64, way : f64, time : f64) : Mat4d {
+    let heading : f64 = math::atan2(-t.cos() * b * way, -t.sin() * a * way);
+    return shift(cx + t.cos() * a, (time * 1.3 + cx).sin() * 0.07, cz + t.sin() * b)
+        .times(Mat4d::rotationY(heading))
+        .times(Mat4d::rotationZ((time * 1.1 + cx).sin() * 0.04))
+        .times(Mat4d::rotationX((time * 0.9 + cz).sin() * 0.05));
+}
+
+/** Une nacelle sur le câble de `a` à `b`, `t` de 0 à 1. */
+fn riding(a : V3, b : V3, sag : f64, t : f64, time : f64) : Mat4d {
+    let p : V3 = hang(a, b, sag, t);
+    return shift(p.x, p.y, p.z).times(Mat4d::rotationZ((time * 1.6 + a.x).sin() * 0.05));
+}
+
+/** Un aller-retour de 0 à 1, arrondi aux bouts. */
+fn shuttle(t : f64) : f64 {
+    return 0.5 - 0.44 * t.cos();
+}
+
+fn fullscreen(mut gfx : Renderer, kind : ShaderKind, words : i32[], bytes : i64) : ShaderHandle {
+    return gfx.uploadShader(ShaderDesc { kind: kind, frag: words, fragBytes: bytes });
+}
+
+/** Ouvre la fenêtre et tourne jusqu'à ce qu'on quitte ; répond le code de sortie. */
+fn runWorld() : i32 ! PlatformError {
+    let snapping : bool = hasFlag("--snap");
+    var theme : i32 = 0;
+    let asked : string = after("--monde");
+    if (asked.byteLength != 0 && !asked.startsWith("--")) {
+        theme = themeOf(asked);
+        if (theme < 0) {
+            println("ambiance inconnue : ${asked} (crepuscule, aurore, jour, nuit)");
+            return 2;
+        }
+    }
+    var backend : Backend = Backend::Auto;
+    if (hasFlag("--logiciel")) {
+        backend = Backend::Software;
+    }
+
+    let platform = new Platform();
+    defer platform.close();
+    let win = platform.open(WindowDesc {
+        title: "Biscuit — le monde",
+        w: WORLD_VIEW_W,
+        h: WORLD_VIEW_H,
+        resizable: true,
+        hidden: snapping,
+    });
+    defer win.close();
+    let clock = new Clock();
+    defer clock.close();
+    let events = new Events();
+    defer events.close();
+    let gfx = new Renderer(win, RendererDesc { backend: backend, samples: 4, appName: "biscuit" });
+    defer gfx.close();
+    let gpu : bool = gfx.isGpu();
+    println("rendu : ${gfx.backendName()}");
+    if (!gpu && backend == Backend::Auto) {
+        println("pas de carte graphique (${gfx.fallbackReason()}) : rendu simplifie");
+    }
+
+    // La pâte, puis tout le décor, modelés une fois.
+    let t0 : i64 = clock.micros();
+    let map : i64 = Mem::take((MAP_N as i64) * MAP_N * CHANNELS * 4);
+    defer Mem::release(map);
+    let chips : i64 = Mem::takeZeroed((CHIP_MAX as i64) * CHIP_STRIDE * 8);
+    defer Mem::release(chips);
+    if (Mem::isNil(map) || Mem::isNil(chips)) {
+        println("memoire insuffisante");
+        return 1;
+    }
+    bake(map, chips);
+    var cols : i32 = 720;
+    var rings : i32 = 220;
+    if (!gpu) {
+        cols = 180;
+        rings = 40;
+    }
+    let cookie = gfx.uploadMesh(buildCookie(map, cols, rings));
+    let paint = gfx.uploadTexture(paintCookie(map), SamplerDesc { anisotropy: 8 });
+    let kTown = new Kit(!gpu);
+    let houses : i32 = buildTown(mut kTown);
+    let town = gfx.uploadMesh(kTown.mesh);
+    let kCliffs = new Kit(!gpu);
+    buildCliffs(mut kCliffs);
+    let cliffs = gfx.uploadMesh(kCliffs.mesh);
+    let kBasket = new Kit(!gpu);
+    buildBasket(mut kBasket, COOKIE_R);
+    let basket = gfx.uploadMesh(kBasket.mesh);
+    let kSea = new Kit(!gpu);
+    buildSea(mut kSea);
+    let sea = gfx.uploadMesh(kSea.mesh);
+    let kPetals = new Kit(!gpu);
+    buildPetals(mut kPetals);
+    let petals = gfx.uploadMesh(kPetals.mesh);
+    let kRed = new Kit(!gpu);
+    buildSailboat(mut kRed, 0xE8604C);
+    let redBoat = gfx.uploadMesh(kRed.mesh);
+    let kBlue = new Kit(!gpu);
+    buildSailboat(mut kBlue, 0x3D8FC4);
+    let blueBoat = gfx.uploadMesh(kBlue.mesh);
+    let kSteamer = new Kit(!gpu);
+    buildSteamer(mut kSteamer);
+    let steamer = gfx.uploadMesh(kSteamer.mesh);
+    let kGondola = new Kit(!gpu);
+    buildGondola(mut kGondola);
+    let gondola = gfx.uploadMesh(kGondola.mesh);
+    let kGull = new Kit(!gpu);
+    buildBird(mut kGull, 0xFFFFFF, 0x6A5A9E, 0.0);
+    let gull = gfx.uploadMesh(kGull.mesh);
+    let kStork = new Kit(!gpu);
+    buildBird(mut kStork, 0xFFFFFF, 0x2A1B4A, 0.45);
+    let stork = gfx.uploadMesh(kStork.mesh);
+
+    // La couleur vient des sommets, ou de la palette quand smalt dessine sans eux.
+    var plain : TextureHandle = gfx.whiteTexture();
+    if (!gpu) {
+        plain = gfx.uploadTexture(palette(), SamplerDesc { nearest: true, mipmaps: false });
+    }
+    if (cookie.isNone() || paint.isNone() || town.isNone() || cliffs.isNone() || basket.isNone()
+        || sea.isNone() || plain.isNone()) {
+        println("le decor n'a pas pu etre charge");
+        return 1;
+    }
+
+    let toon = gfx.uploadShader(ShaderDesc {
+        kind: ShaderKind::Mesh,
+        vert: Shaders::toonVert(),
+        vertBytes: Shaders::toonVertBytes(),
+        frag: Shaders::toonFrag(),
+        fragBytes: Shaders::toonFragBytes(),
+    });
+    let sky = fullscreen(mut gfx, ShaderKind::Background, Shaders::sky(), Shaders::skyBytes());
+    let ink = fullscreen(mut gfx, ShaderKind::Pass, Shaders::ink(), Shaders::inkBytes());
+    let blur = fullscreen(mut gfx, ShaderKind::Pass, Shaders::blur(), Shaders::blurBytes());
+    let finish = fullscreen(mut gfx, ShaderKind::Pass, Shaders::finish(), Shaders::finishBytes());
+    if (gpu && (toon.isNone() || sky.isNone() || ink.isNone() || blur.isNone() || finish.isNone())) {
+        println("la carte graphique a refuse un shader ; essayer --logiciel");
+        return 1;
+    }
+    let ready : i64 = clock.micros() - t0;
+
+    let mood = new Mood(theme);
+    let camera = new Camera();
+    camera.setFieldOfView(0.80);
+    camera.setRange(0.5, 4500.0);
+    let scene = new Scene(128);
+    let font = BitmapFont::baked(Face::Ui);
+    let pacer = new FramePacer(60);
+
+    var yaw : f64 = WORLD_START_YAW;
+    var pitch : f64 = WORLD_START_PITCH;
+    var dist : f64 = WORLD_START_DIST;
+    var shown : f64 = WORLD_START_DIST * 1.9;
+    var time : f64 = 0.0;
+    var spin : f64 = 0.0;
+    var push : f64 = 0.0;
+    var auto : bool = true;
+    var help : bool = !snapping && !hasFlag("--sans-lettres");
+    var dragging : bool = false;
+    var turning : bool = false;
+    var shot : bool = false;
+    var frames : i32 = 0;
+    var running : bool = true;
+    if (snapping) {
+        time = numAfter("--instant", SNAP_TIME);
+        shown = dist;
+    }
+
+    while (running && win.isOpen()) {
+        let dt : f64 = pacer.tick(mut clock).min(0.1);
+        events.pump(mut win, mut clock);
+        while (events.hasNext()) {
+            let e = events.next();
+            match e.kind {
+                EventKind::Quit => {
+                    running = false;
+                },
+                EventKind::KeyDown => {
+                    if (e.scancode == Scancode::Escape) { running = false; }
+                    if (!e.repeat) {
+                        if (e.scancode == Scancode::Space) { auto = !auto; }
+                        if (e.scancode == Scancode::C) { mood.goal = (mood.goal + 1) % THEMES; }
+                        if (e.scancode == Scancode::H) { help = !help; }
+                        if (e.scancode == Scancode::F12) { shot = true; }
+                        if (e.scancode == Scancode::R) {
+                            yaw = WORLD_START_YAW;
+                            pitch = WORLD_START_PITCH;
+                            dist = WORLD_START_DIST;
+                            spin = 0.0;
+                            push = 0.0;
+                            auto = true;
+                        }
+                    }
+                },
+                EventKind::MouseButtonDown => {
+                    if (e.button == MouseButton::Left) { dragging = true; }
+                    if (e.button == MouseButton::Right) { turning = true; }
+                },
+                EventKind::MouseButtonUp => {
+                    if (e.button == MouseButton::Left) { dragging = false; }
+                    if (e.button == MouseButton::Right) { turning = false; }
+                },
+                EventKind::MouseMotion => {
+                    if (dragging) {
+                        yaw = yaw - (e.dx as f64) * 0.004;
+                        pitch = pitch + (e.dy as f64) * 0.003;
+                    }
+                    if (turning) {
+                        push = (push + (e.dx as f64) * 0.06).max(-9.0).min(9.0);
+                    }
+                },
+                EventKind::MouseWheel => {
+                    dist = dist * (1.0 - (e.wheel as f64) * 0.08);
+                },
+                _ => {},
+            }
+        }
+        if (events.isKeyDown(Scancode::Left)) { yaw = yaw - dt * 0.9; }
+        if (events.isKeyDown(Scancode::Right)) { yaw = yaw + dt * 0.9; }
+        if (events.isKeyDown(Scancode::Up)) { pitch = pitch + dt * 0.6; }
+        if (events.isKeyDown(Scancode::Down)) { pitch = pitch - dt * 0.6; }
+        pitch = pitch.max(0.03).min(1.1);
+        dist = dist.max(14.0).min(75.0);
+
+        if (!snapping) {
+            time = time + dt;
+            mood.step((dt * 2.2).min(1.0));
+            shown = shown + (dist - shown) * (dt * 1.7).min(1.0);
+            // Lancé au clic droit, le biscuit tourne puis revient de face.
+            spin = spin + push * dt;
+            push = push * (1.0 - (dt * 0.7).min(1.0));
+            if (!turning && push.abs() < 1.0) {
+                let front : f64 = (spin / (2.0 * PI)).round() * 2.0 * PI;
+                spin = spin + (front - spin) * (dt * 1.2).min(1.0);
+            }
+        }
+        if (win.minimised()) {
+            continue;
+        }
+
+        var swing : f64 = 0.0;
+        if (auto) {
+            swing = (time * 0.11).sin() * 0.16;
+        }
+        let around : f64 = yaw + swing;
+        let aim : Vec3d = Vec3d::make(0.8, 9.9, 0.0);
+        camera.setViewport(win.width(), win.height());
+        camera.moveTo(Vec3d::make(
+            aim.x + around.sin() * pitch.cos() * shown,
+            (aim.y + pitch.sin() * shown).max(0.8),
+            aim.z + around.cos() * pitch.cos() * shown
+        ));
+        camera.lookAt(aim);
+
+        let bob : f64 = COOKIE_Y + (time * 0.55).sin() * 0.35;
+        scene.reset();
+        scene.setCamera(camera);
+        scene.setClear(mood.color(T_SKY));
+        scene.setSun(DirectionalLight::make(Vec3d::make(0.55, -0.62, -0.56), mood.color(T_LIGHT)));
+        scene.setAmbient(mood.color(T_SHADE).scaled(3.0));
+        scene.setUser(0, Vec4d::make(time, 0.0, 0.0, 0.0));
+        scene.setUser(1, Vec4d::make(COOKIE_X, bob, COOKIE_Z, COOKIE_R));
+        mood.tell(mut scene);
+        scene.setDrawUser(Vec4d::zero());
+        scene.setBackground(sky, plain);
+        scene.useShader(toon);
+
+        // Le biscuit se balance, face à la caméra, morsure en haut à droite.
+        let hung : Mat4d = shift(COOKIE_X, bob, COOKIE_Z)
+            .times(Mat4d::rotationY((time * 0.33).sin() * 0.34 + spin))
+            .times(Mat4d::rotationZ((time * 0.47).sin() * 0.025));
+        var mat : Material = Material::textured();
+        mat.cullBackface = false;
+        let face : Mat4d = hung
+            .times(Mat4d::rotationZ(1.15))
+            .times(Mat4d::rotationX(PI * 0.5))
+            .times(Mat4d::scaling(Vec3d::make(COOKIE_R, COOKIE_R, COOKIE_R)));
+        place(mut scene, cookie, paint, mat, face, 0.0, 0.0, gpu);
+        place(mut scene, basket, plain, mat, hung, 0.0, 0.0, gpu);
+        place(mut scene, town, plain, mat, Mat4d::identity(), 0.0, 0.0, gpu);
+        place(mut scene, cliffs, plain, mat, Mat4d::identity(), 0.0, 0.0, gpu);
+
+        place(mut scene, redBoat, plain, mat, afloat(-20.5, 8.5, 4.5, 3.0, time * 0.07 + 2.6, 1.0, time), 0.0, 0.0, gpu);
+        place(mut scene, blueBoat, plain, mat, afloat(21.0, -3.0, 5.0, 3.2, 1.0 - time * 0.06, -1.0, time), 0.0, 0.0, gpu);
+        place(mut scene, redBoat, plain, mat, afloat(-6.0, -27.0, 15.0, 4.0, time * 0.04 + 0.4, 1.0, time), 0.0, 0.0, gpu);
+        place(mut scene, blueBoat, plain, mat, afloat(0.0, -41.0, 14.0, 4.0, 2.2 - time * 0.035, -1.0, time), 0.0, 0.0, gpu);
+        place(mut scene, steamer, plain, mat, afloat(-3.0, 15.0, 10.5, 2.6, time * -0.09 + 2.5, -1.0, time), 0.0, 0.0, gpu);
+
+        place(mut scene, gondola, plain, mat, riding(cableA(), cableB(), 2.0, shuttle(time * 0.12), time), 0.0, 0.0, gpu);
+        place(mut scene, gondola, plain, mat, riding(cableB(), cableC(), 2.2, shuttle(time * 0.10 + 1.4), time), 0.0, 0.0, gpu);
+
+        for (i of 0..13) {
+            let k : f64 = i as f64;
+            let a : f64 = time * (0.16 + 0.012 * (k * 1.7).sin()) + k * 0.42 + (k * 2.3).sin() * 0.25;
+            let r : f64 = 13.0 + (k * 1.9).sin() * 3.5;
+            let model : Mat4d = shift(
+                COOKIE_X + a.cos() * r,
+                17.5 + (k * 2.9).sin() * 4.0 + (time * 0.5 + k).sin() * 0.5,
+                COOKIE_Z + a.sin() * r
+            )
+                .times(Mat4d::rotationY(-a - PI * 0.5))
+                .times(Mat4d::rotationX(-0.25))
+                .times(Mat4d::scaling(Vec3d::make(0.95, 0.95, 0.95)));
+            place(mut scene, gull, plain, mat, model, k * 1.3, 7.0 + (k * 3.1).sin() * 1.5, gpu);
+        }
+        // La cigogne, qui passe devant nous de temps à autre.
+        let lap : f64 = (time * 0.055 + 0.08) - (time * 0.055 + 0.08).floor();
+        place(
+            mut scene,
+            stork,
+            plain,
+            mat,
+            shift(-30.0 + lap * 66.0, 8.2 + (lap * 6.0).sin() * 1.5, 19.0 - lap * 6.0)
+                .times(Mat4d::rotationY(0.12))
+                .times(Mat4d::rotationX(0.45))
+                .times(Mat4d::scaling(Vec3d::make(1.7, 1.7, 1.7))),
+            0.6,
+            3.4,
+            false
+        );
+
+        scene.setDrawUser(Vec4d::zero());
+        scene.add(sea, plain, mat, Mat4d::identity());
+        if (gpu) {
+            scene.add(petals, plain, mat, Mat4d::identity());
+            // L'encre, puis la lueur (une large, une plus large), puis la finition.
+            scene.addPass(ink, plain, true);
+            scene.setDrawUser(Vec4d::make(1.6, 0.0, 1.0, 0.0));
+            scene.addPass(blur, plain, false);
+            scene.setDrawUser(Vec4d::make(0.0, 1.6, 0.0, 0.0));
+            scene.addPass(blur, plain, false);
+            scene.setDrawUser(Vec4d::make(5.5, 0.0, 0.0, 0.0));
+            scene.addPass(blur, plain, false);
+            scene.setDrawUser(Vec4d::make(0.0, 5.5, 0.0, 0.0));
+            scene.addPass(blur, plain, false);
+            scene.setDrawUser(Vec4d::zero());
+            scene.addPass(finish, plain, false);
+        }
+
+        let last : bool = snapping && frames >= 8;
+        let grab : bool = shot || last;
+        // Sans le texte d'aide, pour une image propre.
+        if (help && !grab) {
+            let f : Frame = gfx.overlay();
+            f.fillRect(Rect::make(0, win.height() - 34, win.width(), 34), 0x2A1B4A);
+            font.draw(
+                f,
+                16,
+                win.height() - 13,
+                "Glisser : tourner autour    Molette : approcher    Clic droit : lancer le biscuit    C : ambiance (${themeName(mood.goal)})    Espace : camera fixe    R : recentrer    F12 : capture    H : masquer    Echap : quitter    ${pacer.fps().round()} ips",
+                0xFFE9D0
+            );
+        }
+        if (grab) {
+            gfx.captureNext();
+        }
+        let ok : bool = gfx.render(mut scene, win);
+        if (!ok && gfx.isLost()) {
+            println("carte graphique perdue ; relancer avec --logiciel");
+            return 1;
+        }
+        if (grab && ok) {
+            let px : FramePixels = gfx.captured();
+            if (px.isEmpty() || !Bmp::write("biscuit.bmp", px.frame())) {
+                println("impossible d'ecrire biscuit.bmp");
+                if (last) {
+                    return 1;
+                }
+            }
+            shot = false;
+            if (last) {
+                println("decor ${ready / 1000} ms, ${houses} batiments, ${scene.drawCount()} objets");
+                running = false;
+            }
+        }
+        frames = frames + 1;
+        if (snapping && frames > 600) {
+            println("aucune image en 600 essais");
+            return 1;
+        }
+    }
+    return 0;
+}

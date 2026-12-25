@@ -70,7 +70,8 @@ jobs:
       - name: Bake one cookie
         shell: pwsh
         run: |
-          foreach ($flag in '', '--sans-lettres') {
+          # The runners have no GPU: --monde checks the software fallback.
+          foreach ($flag in '', '--sans-lettres', '--monde') {
             Remove-Item biscuit.bmp -ErrorAction SilentlyContinue
             $a = @('--snap', '0.85', '0.25', '1.18', '1') + @($flag | Where-Object { $_ })
             $p = Start-Process .\target\biscuit.exe -ArgumentList $a -PassThru -NoNewWindow
@@ -122,9 +123,10 @@ jobs:
           sudo apt-get install -y ./dist/*.deb
           desktop-file-validate /usr/share/applications/cookiedelicieux.desktop
           cd "$RUNNER_TEMP"
-          for flag in "" --sans-lettres; do
+          # No GPU here either: --monde checks the software fallback.
+          for flag in "" --sans-lettres --monde; do
             rm -f biscuit.bmp
-            timeout 60 xvfb-run -a -s '-screen 0 1280x900x24' cookiedelicieux --snap 0.85 0.25 1.18 1 $flag
+            timeout 60 xvfb-run -a -s '-screen 0 1600x900x24' cookiedelicieux --snap 0.85 0.25 1.18 1 $flag
             test "$(stat -c %s biscuit.bmp)" -gt 1000000
           done
 

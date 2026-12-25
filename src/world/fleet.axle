@@ -1,0 +1,154 @@
+// fleet — ce qui se déplace : voiliers, vapeur, nacelles du téléphérique, oiseaux.
+// Chacun est modelé autour de l'origine, le nez vers +x ; viewer.axle les promène.
+
+use crate::core::vec::V3;
+use crate::core::vec::v3;
+use crate::world::kit::Kit;
+use crate::world::kit::M_BIRD;
+use crate::world::kit::M_LAMP;
+use crate::world::kit::M_PLAIN;
+use crate::world::kit::M_SAIL;
+use crate::world::kit::M_SMOKE;
+use crate::world::kit::M_WALL;
+
+/** La section d'une coque à `t` (0 poupe .. 1 proue) : demi-largeur. */
+fn beam(t : f64) : f64 {
+    return (1.0 - (t * 1.35 - 0.35).max(0.0).pow(2.2)) * (0.72 + 0.28 * (t * 5.0).min(1.0));
+}
+
+fn hull(mut k : Kit, l : f64, w : f64, h : f64, color : i32) : void {
+    let n : i32 = 10;
+    for (i of 0..n) {
+        let t : f64 = (i as f64) / (n as f64);
+        let u : f64 = ((i + 1) as f64) / (n as f64);
+        let x : f64 = (t - 0.5) * l;
+        let y : f64 = (u - 0.5) * l;
+        let a : f64 = beam(t) * w * 0.5;
+        let b : f64 = beam(u) * w * 0.5;
+        let p : f64 = h + (t - 0.4) * (t - 0.4) * h * 1.2;
+        let q : f64 = h + (u - 0.4) * (u - 0.4) * h * 1.2;
+        let m : f64 = 0.62;
+        for (side of 0..2) {
+            let g : f64 = 1.0 - 2.0 * (side as f64);
+            k.face(v3(x, -0.25, a * 0.55 * g), v3(y, -0.25, b * 0.55 * g), v3(y, q * m, b * 0.92 * g), v3(x, p * m, a * 0.92 * g), M_PLAIN, color);
+            k.face(v3(x, p * m, a * 0.92 * g), v3(y, q * m, b * 0.92 * g), v3(y, q, b * g), v3(x, p, a * g), M_PLAIN, 0xFFF1DE);
+        }
+        k.face(v3(x, h * 0.8, a), v3(y, h * 0.8, b), v3(y, h * 0.8, -b), v3(x, h * 0.8, -a), M_PLAIN, 0xB47A6A);
+    }
+    k.face(v3(-l * 0.5, -0.25, -w * 0.2), v3(-l * 0.5, -0.25, w * 0.2), v3(-l * 0.5, h * 1.19, w * 0.36), v3(-l * 0.5, h * 1.19, -w * 0.36), M_PLAIN, color);
+}
+
+/** Une voile triangulaire gonflée, du mât (`x`) vers l'écoute. */
+fn sail(mut k : Kit, x : f64, y : f64, w : f64, h : f64, belly : f64, color : i32) : void {
+    let n : i32 = 8;
+    for (j of 0..n) {
+        for (i of 0..n) {
+            let a : V3 = sailAt(x, y, w, h, belly, i as f64 / (n as f64), j as f64 / (n as f64));
+            let b : V3 = sailAt(x, y, w, h, belly, (i + 1) as f64 / (n as f64), j as f64 / (n as f64));
+            let c : V3 = sailAt(x, y, w, h, belly, (i + 1) as f64 / (n as f64), (j + 1) as f64 / (n as f64));
+            let d : V3 = sailAt(x, y, w, h, belly, i as f64 / (n as f64), (j + 1) as f64 / (n as f64));
+            let m : V3 = v3(0.15, 0.1, 0.98);
+            let v0 : f64 = j as f64 / (n as f64);
+            let v1 : f64 = (j + 1) as f64 / (n as f64);
+            let p : i32 = k.put(a, m, 0.0, v0, M_SAIL, color, 1.0, 1.0);
+            let q : i32 = k.put(b, m, 1.0, v0, M_SAIL, color, 1.0, 1.0);
+            let r : i32 = k.put(c, m, 1.0, v1, M_SAIL, color, 1.0, 1.0);
+            let s : i32 = k.put(d, m, 0.0, v1, M_SAIL, color, 1.0, 1.0);
+            k.mesh.quad(p, q, r, s);
+        }
+    }
+}
+
+fn sailAt(x : f64, y : f64, w : f64, h : f64, belly : f64, u : f64, v : f64) : V3 {
+    let span : f64 = w * (1.0 - v * 0.96);
+    return v3(x + span * u, y + h * v, belly * 4.0 * u * (1.0 - u) * (1.0 - v) + belly * u * 0.5);
+}
+
+fn buildSailboat(mut k : Kit, color : i32) : void {
+    k.at(0.0, 0.0, 0.0, 0.0, 2);
+    hull(mut k, 3.4, 1.2, 0.62, 0x8A3F56);
+    k.box(-0.05, 0.4, 0.0, 0.09, 4.1, 0.09, M_PLAIN, 0x5A3448, 0x5A3448);
+    sail(mut k, -0.12, 0.95, -1.65, 3.2, 0.32, color);
+    sail(mut k, 0.10, 0.90, 1.55, 2.7, 0.26, 0xF4B34F);
+    k.flag(-0.05, 4.4, 0.0, 0.45, 0xE2506A);
+    k.ball(-1.45, 1.05, 0.0, 0.13, M_LAMP, 0xFFD98A);
+}
+
+fn buildSteamer(mut k : Kit) : void {
+    k.at(0.0, 0.0, 0.0, 0.0, 25);
+    hull(mut k, 5.4, 1.6, 0.62, 0xB4365F);
+    k.box(-0.35, 0.5, 0.0, 3.2, 0.85, 1.05, M_WALL, 0xFFF1DE, 0xE2506A);
+    k.box(-0.35, 1.35, 0.0, 3.5, 0.09, 1.35, M_PLAIN, 0xE2506A, 0xE2506A);
+    k.box(0.75, 1.44, 0.0, 0.9, 0.6, 0.85, M_WALL, 0xFCEBC8, 0x2D93A6);
+    k.drum(-0.7, 1.40, 0.0, 0.20, 0.23, 1.0, 9, M_PLAIN, 0x3D4FB4);
+    k.drum(-0.7, 2.05, 0.0, 0.225, 0.235, 0.18, 9, M_PLAIN, 0xFFF1DE);
+    k.bunting(v3(-2.6, 1.5, 0.0), v3(-0.7, 2.6, 0.0), 0.12, 7);
+    k.bunting(v3(-0.7, 2.6, 0.0), v3(2.6, 1.4, 0.0), 0.15, 11);
+    for (i of 0..5) {
+        k.ball(-1.7 + (i as f64) * 0.68, 1.22, 0.60, 0.075, M_LAMP, 0xFFD98A);
+    }
+    if (!k.flat) {
+        for (i of 0..11) {
+            k.at(0.0, 0.0, 0.0, 0.0, i * 3);
+            k.ball(-0.7, 2.5, 0.0, 0.25, M_SMOKE, 0xFFFFFF);
+        }
+    }
+}
+
+/** Une nacelle de téléphérique ; l'origine est au câble. */
+fn buildGondola(mut k : Kit) : void {
+    k.at(0.0, 0.0, 0.0, 0.0, 28);
+    k.box(0.0, -0.75, 0.0, 0.06, 0.75, 0.06, M_PLAIN, 0x4A2E4E, 0x4A2E4E);
+    k.box(0.0, -1.75, 0.0, 1.25, 0.95, 0.85, M_WALL, 0xE2506A, 0xE2506A);
+    k.box(0.0, -0.82, 0.0, 1.45, 0.11, 1.0, M_PLAIN, 0x2D93A6, 0x2D93A6);
+    k.ball(0.0, -1.86, 0.0, 0.12, M_LAMP, 0xFFD98A);
+}
+
+/** Un oiseau aux ailes à deux tons ; `uv.x` dit à toon.vert de combien l'aile bat. */
+fn buildBird(mut k : Kit, body : i32, tip : i32, neck : f64) : void {
+    k.at(0.0, 0.0, 0.0, 0.0, 0);
+    let up : V3 = v3(0.0, 1.0, 0.0);
+    for (side of 0..2) {
+        let g : f64 = 1.0 - 2.0 * (side as f64);
+        for (i of 0..6) {
+            let u : f64 = (i as f64) / 6.0;
+            let v : f64 = ((i + 1) as f64) / 6.0;
+            var c : i32 = body;
+            if (i > 2) { c = tip; }
+            let a : i32 = k.put(v3(wingFront(u), 0.0, u * 1.5 * g), up, u, 0.0, M_BIRD, c, 1.0, 1.0);
+            let b : i32 = k.put(v3(wingFront(v), 0.0, v * 1.5 * g), up, v, 0.0, M_BIRD, c, 1.0, 1.0);
+            let d : i32 = k.put(v3(wingBack(v), 0.0, v * 1.5 * g), up, v, 1.0, M_BIRD, c, 1.0, 1.0);
+            let e : i32 = k.put(v3(wingBack(u), 0.0, u * 1.5 * g), up, u, 1.0, M_BIRD, c, 1.0, 1.0);
+            k.mesh.quad(a, b, d, e);
+        }
+    }
+    // Le corps, un fuseau ; puis le cou, le bec et la queue.
+    for (i of 0..6) {
+        let a : f64 = (i as f64) / 6.0 * 6.2832;
+        let b : f64 = ((i + 1) as f64) / 6.0 * 6.2832;
+        let p : V3 = v3(0.05, a.cos() * 0.11, a.sin() * 0.11);
+        let q : V3 = v3(0.05, b.cos() * 0.11, b.sin() * 0.11);
+        let nose : V3 = v3(0.45 + neck, 0.05 + neck * 0.12, 0.0);
+        let tail : V3 = v3(-0.75, 0.0, 0.0);
+        spike(mut k, p, q, nose, body);
+        spike(mut k, p, q, tail, tip);
+    }
+    let beak : V3 = v3(0.72 + neck * 1.45, 0.04 + neck * 0.10, 0.0);
+    spike(mut k, v3(0.40 + neck, 0.10 + neck * 0.1, 0.03), v3(0.40 + neck, 0.0, -0.03), beak, 0xE8604C);
+}
+
+fn spike(mut k : Kit, p : V3, q : V3, r : V3, color : i32) : void {
+    let n : V3 = v3(0.0, (p.y + q.y) * 4.5, (p.z + q.z) * 4.5);
+    let a : i32 = k.put(p, n, 0.0, 0.0, M_BIRD, color, 1.0, 1.0);
+    let b : i32 = k.put(q, n, 0.0, 0.0, M_BIRD, color, 1.0, 1.0);
+    let c : i32 = k.put(r, n, 0.0, 0.0, M_BIRD, color, 1.0, 1.0);
+    k.mesh.triangle(a, b, c);
+}
+
+fn wingFront(u : f64) : f64 {
+    return 0.22 + 0.16 * (u * 3.14).sin() - 0.36 * u * u;
+}
+
+fn wingBack(u : f64) : f64 {
+    return -0.22 - 0.10 * u - 0.10 * u * u + 0.02 * (u * 22.0).sin();
+}

@@ -1,0 +1,108 @@
+// themes — les ambiances : quinze couleurs et trois réglages chacune. En changer
+// fond l'une dans l'autre, au lieu de couper.
+
+use calx::Vec4d;
+use smalt::{Color, Scene};
+
+const THEMES : i32 = 4;
+
+/** Couleurs par ambiance ; la couleur `i` est `fr.user[2 + i]` dans common.glsl. */
+const TINTS : i32 = 15;
+
+const T_SKY : i32 = 2;
+const T_LIGHT : i32 = 6;
+const T_SHADE : i32 = 7;
+
+fn themeName(t : i32) : string {
+    if (t == 1) { return "aurore"; }
+    if (t == 2) { return "jour"; }
+    if (t == 3) { return "nuit"; }
+    return "crepuscule";
+}
+
+/** L'ambiance qui porte ce nom, ou -1. */
+fn themeOf(name : string) : i32 {
+    for (t of 0..THEMES) {
+        if (themeName(t) == name) {
+            return t;
+        }
+    }
+    return -1;
+}
+
+/**
+ * Les couleurs, dans l'ordre : ciel haut, milieu, bas ; nuage clair, sombre ; encre ;
+ * lumière, ombre ; mer sombre, claire ; lueur du biscuit ; brume ; fenêtres ; feuillage
+ * clair, sombre.
+ */
+fn tints(t : i32) : i32[] {
+    if (t == 1) {
+        return [
+            0x5566B4, 0xF0948E, 0xFFDCA0, 0xFFCBAA, 0xBE6C94, 0x43203F, 0xFFF2DC, 0xB07CB0, 0x84559A,
+            0xFFB496, 0xFFE3A0, 0xFFC4A2, 0xFFDC78, 0xFFAA8C, 0xDE5E74
+        ];
+    }
+    if (t == 2) {
+        return [
+            0x3C8CDC, 0x7CC6F0, 0xE6F6E6, 0xFFFFFF, 0xA2CAEA, 0x1F3358, 0xFFFCF0, 0x94A8E0, 0x2E86BC,
+            0x84D8E0, 0xFFE9A8, 0xCBE9EE, 0xFFE6A6, 0x9CDC72, 0x46A25E
+        ];
+    }
+    if (t == 3) {
+        return [
+            0x0E1440, 0x26357E, 0x5470BA, 0x546CBA, 0x1F2A68, 0x0A0C26, 0xB8CCFF, 0x4E58AC, 0x141E58,
+            0x466EBC, 0xFFD88E, 0x384E98, 0xFFCB66, 0xA08CF0, 0x5442A8
+        ];
+    }
+    return [
+        0x6552A6, 0x9A7AC6, 0xE6AED2, 0xBCA0E0, 0x6C58A2, 0x2A1B4A, 0xFFF0F8, 0x8672CC, 0x56468F,
+        0xAA8CD2, 0xFFE2AE, 0xB997D4, 0xFFD27A, 0xFFB6D2, 0xDC749F
+    ];
+}
+
+/** Étoiles, part des fenêtres allumées, force de la lueur. */
+fn mood(t : i32) : Vec4d {
+    if (t == 1) { return Vec4d::make(0.25, 0.60, 0.55, 0.0); }
+    if (t == 2) { return Vec4d::make(0.0, 0.12, 0.35, 0.0); }
+    if (t == 3) { return Vec4d::make(1.0, 0.86, 1.05, 0.0); }
+    return Vec4d::make(0.55, 0.74, 0.75, 0.0);
+}
+
+/** L'ambiance affichée, en route vers celle qu'on a demandée. */
+class Mood {
+    now   : f64[];
+    pub goal : i32;
+
+    constructor(theme : i32) {
+        self.goal = theme;
+        self.now = new f64[48];
+        self.step(1.0);
+    }
+
+    /** Rapproche les couleurs de l'ambiance voulue d'une part `k`. */
+    pub fn step(mut self, k : f64) : void {
+        let want : i32[] = tints(self.goal);
+        for (i of 0..TINTS) {
+            for (c of 0..3) {
+                let v : f64 = (((want[i] >> (16 - 8 * c)) & 255) as f64) / 255.0;
+                self.now[i * 3 + c] = self.now[i * 3 + c] + (v - self.now[i * 3 + c]) * k;
+            }
+        }
+        let m : Vec4d = mood(self.goal);
+        self.now[45] = self.now[45] + (m.x - self.now[45]) * k;
+        self.now[46] = self.now[46] + (m.y - self.now[46]) * k;
+        self.now[47] = self.now[47] + (m.z - self.now[47]) * k;
+    }
+
+    pub fn color(self, i : i32) : Color {
+        return Color::rgb(self.now[i * 3], self.now[i * 3 + 1], self.now[i * 3 + 2]);
+    }
+
+    /** Donne la palette aux shaders. */
+    pub fn tell(self, mut scene : Scene) : void {
+        for (i of 0..TINTS) {
+            scene.setUser(2 + i, Vec4d::make(self.now[i * 3], self.now[i * 3 + 1], self.now[i * 3 + 2], 1.0));
+        }
+        scene.setUser(18, Vec4d::make(self.now[45], self.now[46], self.now[47], 0.0));
+    }
+}

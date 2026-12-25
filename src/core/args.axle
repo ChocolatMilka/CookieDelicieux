@@ -33,3 +33,22 @@ fn num(i : i32, other : f64) : f64 {
         return other;
     }
 }
+
+/** L'argument qui suit `flag`, ou vide. */
+fn after(flag : string) : string {
+    for (i of 1..argc()) {
+        if (arg(i) == flag) {
+            return arg(i + 1);
+        }
+    }
+    return "";
+}
+
+/** Le nombre qui suit `flag`, ou `other`. */
+fn numAfter(flag : string, other : f64) : f64 {
+    try {
+        return after(flag).toF64();
+    } catch e : ParseException {
+        return other;
+    }
+}

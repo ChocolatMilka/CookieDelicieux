@@ -15,6 +15,27 @@ And yes, someone took a bite:
 
 ![Close-up of the bite](docs/bite.png)
 
+## The animated world
+
+`--monde` ("world") leaves the characters behind: the same cookie, now a giant hot-air
+balloon over a floating village, in flat cartoon colours with inked outlines.
+
+![The cookie as a balloon over the village](docs/world.png)
+
+It is real-time 3D through smalt's Vulkan renderer, and still has no image, model or texture
+file. There are four moods, `crepuscule`, `aurore`, `jour` and `nuit`; `C` fades from one to
+the next:
+
+![The four moods](docs/world-moods.png)
+
+```
+target\biscuit.exe --monde
+target\biscuit.exe --monde nuit
+```
+
+Without a Vulkan GPU it falls back to smalt's software renderer: same scene and animation,
+but no outlines, painted sky, reflections or glow, and a much lower frame rate.
+
 ## Download
 
 Each [release](https://github.com/ChocolatMilka/CookieDelicieux/releases) carries a
@@ -50,6 +71,15 @@ If you already cloned without it, run `git submodule update --init --recursive`.
 When combining them, put `--snap` first:
 `target\biscuit.exe --snap 0.5 5.0 2.0 1 --sans-lettres`
 
+For the animated world:
+
+| Option | Effect |
+|---|---|
+| `--monde [mood]` | open the animated world; `crepuscule` by default |
+| `--logiciel` | force the software renderer |
+| `--sans-lettres` | start with the help hidden |
+| `--snap [--instant seconds]` | render one moment to `biscuit.bmp` and quit |
+
 ### Controls
 
 The on-screen help is in French.
@@ -67,6 +97,17 @@ The on-screen help is in French.
 | `H` | toggle the help |
 | `Esc` | quit |
 
+In the animated world:
+
+| Input | Action |
+|---|---|
+| Drag / arrow keys | move around the village |
+| Mouse wheel | zoom |
+| Right-drag | spin the cookie |
+| `C` | next mood |
+| `Space` | stop the camera's slow sway |
+| `R`, `F12`, `H`, `Esc` | as above |
+
 ## How it works
 
 1. **Baking** (`src/cookie/dough.axle`): at startup, noise and Voronoi cells are baked into
@@ -80,8 +121,24 @@ The on-screen help is in French.
    light in the cell. That keeps edges and cracks sharp.
 
 Frames are split into bands of rows and rendered in parallel on the CPU.
-`src/core/` holds the noise, vector and command-line helpers, and `src/ascii/viewer.axle`
-the window, input and main loop. Code comments are in French.
+
+The animated world reuses step 1, then turns the maps into a mesh and hands everything to
+the GPU: `toon.frag` draws timber, windows, tiles and waves from each face's coordinates,
+`sky.frag` paints the clouds, and `ink.frag` traces outlines where the depth jumps.
+
+### Source layout
+
+```
+src/main.axle     picks one of the two programs
+src/core/         noise, vectors, command line
+src/cookie/       the cookie itself: baking and ray tracing
+src/ascii/        the ASCII program: glyph atlas, printing, window
+src/world/        the animated world: modelling kit, village, cliffs, boats, balloon, moods
+shaders/world/    its GLSL, compiled into src/world/shaders.axle
+```
+
+After changing a shader, run `tools/build_shaders.sh <path to glslang>` and commit the
+result; an ordinary build needs only the Axle compiler. Code comments are in French.
 
 ## Releasing
 
