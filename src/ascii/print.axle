@@ -1,129 +1,15 @@
-// ascii — des échantillons de lumière aux caractères.
+// print — des échantillons de lumière aux caractères.
 //
 // Chaque case reçoit 2 x 3 rayons. On ne choisit pas le caractère d'après sa
 // seule densité mais d'après sa *forme* : celui dont l'encre est répartie comme
 // la lumière dans la case. C'est ce qui rend nets les bords et les craquelures.
 
-use trace::Scene;
-use trace::V3;
-use trace::trace;
+use crate::ascii::atlas::LEVELS;
+use crate::cookie::trace::Stage;
+use crate::cookie::trace::trace;
+use crate::core::vec::V3;
 
-use smalt::{BitmapFont, Face, Frame, Mem, Surface};
-
-const FIRST : i32 = 32;
-const GLYPHS : i32 = 95;
-
-/** Niveaux de lumière par sous-case dans la table de choix. */
-const LEVELS : i32 = 7;
-
-/** 7 puissance 6. */
-const TABLE : i32 = 117649;
-
-/** Largeur, en pixels de la police, dans laquelle un caractère est tassé. */
-const PEN : f64 = 9.0;
-
-/** Une taille de case : l'encre de chaque caractère et la table de choix. */
-class Atlas : Closeable {
-    pub cw   : i32;
-    pub ch   : i32;
-    pub ink  : i64;
-    pub pick : i64;
-
-    constructor(font : BitmapFont, cw : i32, ch : i32) {
-        self.cw = cw;
-        self.ch = ch;
-        self.ink = Mem::takeZeroed((GLYPHS as i64) * cw * ch * 4);
-        self.pick = Mem::takeZeroed((TABLE as i64) * 4);
-        self.draw(font);
-        self.learn();
-    }
-
-    /** Rééchantillonne la police de smalt dans des cases de même largeur. */
-    fn draw(mut self, font : BitmapFont) : void {
-        let sheet = new Surface(24, 20);
-        defer sheet.close();
-        let f : Frame = sheet.frame();
-        for (g of 0..GLYPHS) {
-            f.fill(0);
-            let adv : f64 = font.glyph(f, 4, 13, FIRST + g, 0xFFFFFF) as f64;
-            let span : f64 = adv.max(PEN);
-            let left : f64 = 4.0 + (adv - span) * 0.5;
-            for (y of 0..self.ch) {
-                for (x of 0..self.cw) {
-                    var sum : i32 = 0;
-                    for (v of 0..6) {
-                        for (u of 0..6) {
-                            let sx : f64 = left
-                                + ((x as f64) + ((u as f64) + 0.5) / 6.0) / (self.cw as f64) * span;
-                            let sy : f64 = 1.5
-                                + ((y as f64) + ((v as f64) + 0.5) / 6.0) / (self.ch as f64) * 15.0;
-                            sum = sum
-                                + (f.at(sx.floorToInt() as i32, sy.floorToInt() as i32) & 255);
-                        }
-                    }
-                    let at : i64 = ((g * self.ch + y) * self.cw + x) as i64;
-                    Mem::putWordOf(self.ink, at, (sum / 30).min(255));
-                }
-            }
-        }
-    }
-
-    /** Pour chaque répartition de lumière possible, le caractère le plus proche. */
-    fn learn(mut self) : void {
-        let shape : f64[] = new f64[570];
-        var best : f64 = 0.001;
-        for (g of 0..GLYPHS) {
-            for (k of 0..6) {
-                var sum : f64 = 0.0;
-                var n : f64 = 0.0;
-                for (y of 0..self.ch) {
-                    for (x of 0..self.cw) {
-                        if ((y * 3 / self.ch) * 2 + x * 2 / self.cw == k) {
-                            sum = sum
-                                + (Mem::wordOf(
-                                    self.ink,
-                                    ((g * self.ch + y) * self.cw + x) as i64
-                                ) as f64);
-                            n = n + 1.0;
-                        }
-                    }
-                }
-                shape[g * 6 + k] = sum / n.max(1.0);
-                best = best.max(sum / n.max(1.0));
-            }
-        }
-        for (i of 0..570) {
-            shape[i] = (shape[i] / best * 1.12).min(1.0);
-        }
-        for (i of 0..TABLE) {
-            var want : f64[6];
-            var rest : i32 = i;
-            for (k of 0..6) {
-                want[k] = ((rest % LEVELS) as f64) / ((LEVELS - 1) as f64);
-                rest = rest / LEVELS;
-            }
-            var near : f64 = 99.0;
-            var pick : i32 = 0;
-            for (g of 0..GLYPHS) {
-                var d : f64 = 0.0;
-                for (k of 0..6) {
-                    let e : f64 = shape[g * 6 + k] - want[k];
-                    d = d + e * e;
-                }
-                if (d < near) {
-                    near = d;
-                    pick = g;
-                }
-            }
-            Mem::putWordOf(self.pick, i as i64, pick);
-        }
-    }
-
-    pub fn close(self) : void {
-        Mem::release(self.ink);
-        Mem::release(self.pick);
-    }
-}
+use smalt::Mem;
 
 /** Où écrire, et avec quoi. */
 struct Page {
@@ -150,7 +36,7 @@ fn film(v : f64) : f64 {
 }
 
 /** Trace et écrit les lignes de caractères [from, to). */
-fn printRows(s : Scene, p : Page, from : i32, to : i32) : i32 {
+fn printRows(s : Stage, p : Page, from : i32, to : i32) : i32 {
     let k : f64 = 2.0 / ((p.h as f64) * p.zoom);
     let paperR : i32 = 15;
     let paperG : i32 = 12;
@@ -249,7 +135,7 @@ fn printRows(s : Scene, p : Page, from : i32, to : i32) : i32 {
 const DOT : i32 = 2;
 
 /** La même scène sans caractères : un rayon par point, lignes de points [from, to). */
-fn paintRows(s : Scene, p : Page, from : i32, to : i32) : i32 {
+fn paintRows(s : Stage, p : Page, from : i32, to : i32) : i32 {
     let k : f64 = 2.0 / ((p.h as f64) * p.zoom);
     let half : f64 = (DOT as f64) * 0.5;
     for (row of from..to) {

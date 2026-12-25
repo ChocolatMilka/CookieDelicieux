@@ -3,24 +3,30 @@
 // Tout se passe dans le repère du biscuit : c'est la caméra et la lumière
 // qu'on tourne, jamais la matière.
 
-use dough::BITE_X;
-use dough::BITE_Z;
-use dough::CHANNELS;
-use dough::CHIP_STRIDE;
-use dough::CH_BITE;
-use dough::CH_BOT;
-use dough::CH_CAVITY;
-use dough::CH_CHIP;
-use dough::CH_EDGE;
-use dough::CH_SALT;
-use dough::CH_TONE;
-use dough::CH_TOP;
-use dough::MAP_EXT;
-use dough::MAP_N;
-use noise::lerp;
-use noise::noise3;
-use noise::sat;
-use noise::smooth;
+use crate::cookie::dough::BITE_X;
+use crate::cookie::dough::BITE_Z;
+use crate::cookie::dough::CHANNELS;
+use crate::cookie::dough::CHIP_STRIDE;
+use crate::cookie::dough::CH_BITE;
+use crate::cookie::dough::CH_BOT;
+use crate::cookie::dough::CH_CAVITY;
+use crate::cookie::dough::CH_CHIP;
+use crate::cookie::dough::CH_EDGE;
+use crate::cookie::dough::CH_SALT;
+use crate::cookie::dough::CH_TONE;
+use crate::cookie::dough::CH_TOP;
+use crate::cookie::dough::MAP_EXT;
+use crate::cookie::dough::MAP_N;
+use crate::core::noise::lerp;
+use crate::core::noise::noise3;
+use crate::core::noise::sat;
+use crate::core::noise::smooth;
+use crate::core::vec::V3;
+use crate::core::vec::along;
+use crate::core::vec::dot;
+use crate::core::vec::mixV;
+use crate::core::vec::unit;
+use crate::core::vec::v3;
 
 use smalt::Mem;
 
@@ -36,35 +42,8 @@ const CRUMBS : i32 = 18;
 /** x, y, z, rayon. */
 const CRUMB_STRIDE : i64 = 4;
 
-struct V3 {
-    x : f64;
-    y : f64;
-    z : f64;
-}
-
-fn v3(x : f64, y : f64, z : f64) : V3 {
-    return V3 { x: x, y: y, z: z };
-}
-
-fn dot(a : V3, b : V3) : f64 {
-    return a.x * b.x + a.y * b.y + a.z * b.z;
-}
-
-fn along(o : V3, d : V3, t : f64) : V3 {
-    return v3(o.x + d.x * t, o.y + d.y * t, o.z + d.z * t);
-}
-
-fn unit(a : V3) : V3 {
-    let k : f64 = 1.0 / dot(a, a).max(0.000000000001).sqrt();
-    return v3(a.x * k, a.y * k, a.z * k);
-}
-
-fn mixV(a : V3, b : V3, t : f64) : V3 {
-    return v3(lerp(a.x, b.x, t), lerp(a.y, b.y, t), lerp(a.z, b.z, t));
-}
-
 /** Tout ce qu'une image partage entre ses rayons. */
-struct Scene {
+struct Stage {
     map       : i64;
     chips     : i64;
     chipCount : i32;
@@ -195,7 +174,7 @@ fn doughColour(tone : f64) : V3 {
 }
 
 /** Matière, normale et creux d'un point touché, mis en lumière. */
-fn light(s : Scene, p : V3, n : V3, d : V3, albedo : V3, gloss : f64, occ : f64, lit : f64) : V3 {
+fn light(s : Stage, p : V3, n : V3, d : V3, albedo : V3, gloss : f64, occ : f64, lit : f64) : V3 {
     let key : f64 = dot(n, s.sun).max(0.0) * lit;
     let sky : f64 = (0.5 + 0.5 * dot(n, s.up)) * occ;
     let edge : f64 = (1.0 + dot(n, d)).max(0.0);
@@ -210,7 +189,7 @@ fn light(s : Scene, p : V3, n : V3, d : V3, albedo : V3, gloss : f64, occ : f64,
     );
 }
 
-fn shadeCookie(s : Scene, p : V3, d : V3) : V3 {
+fn shadeCookie(s : Stage, p : V3, d : V3) : V3 {
     let spot : Spot = spotAt(p.x, p.z);
     let n : V3 = normalAt(s.map, p);
     let lit : f64 = shadow(
@@ -284,7 +263,7 @@ fn placeCrumbs(crumbs : i64, time : f64) : void {
  * La couleur vue par le rayon (`px`, `py`) du plan image ; `x` négatif quand
  * il ne touche rien.
  */
-fn trace(s : Scene, px : f64, py : f64) : V3 {
+fn trace(s : Stage, px : f64, py : f64) : V3 {
     let d : V3 = unit(v3(
         s.fwd.x + s.right.x * px + s.up.x * py,
         s.fwd.y + s.right.y * px + s.up.y * py,

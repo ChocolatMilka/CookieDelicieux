@@ -69,19 +69,19 @@ The on-screen help is in French.
 
 ## How it works
 
-1. **Baking** (`src/dough.axle`): at startup, noise and Voronoi cells are baked into
+1. **Baking** (`src/cookie/dough.axle`): at startup, noise and Voronoi cells are baked into
    640 × 640 maps holding the outline, cracks, chips, sugar, browning, bite and
    cooling-rack marks.
-2. **Tracing** (`src/trace.axle`): each ray is sphere-traced through a rounded disc
+2. **Tracing** (`src/cookie/trace.axle`): each ray is sphere-traced through a rounded disc
    displaced by those maps, then lit with soft shadows, cavity shading and highlights
    on the chocolate. The crumb inside the bite uses 3D noise.
-3. **Printing** (`src/ascii.axle`): each character cell gets 2 × 3 rays. The character
+3. **Printing** (`src/ascii/print.axle`): each character cell gets 2 × 3 rays. The character
    is picked by *shape*, not only by density: the one whose ink is spread most like the
    light in the cell. That keeps edges and cracks sharp.
 
 Frames are split into bands of rows and rendered in parallel on the CPU.
-`src/noise.axle` holds the noise functions, and `src/main.axle` the window, input and
-main loop. Code comments are in French.
+`src/core/` holds the noise, vector and command-line helpers, and `src/ascii/viewer.axle`
+the window, input and main loop. Code comments are in French.
 
 ## Releasing
 

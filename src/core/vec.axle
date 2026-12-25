@@ -1,0 +1,30 @@
+// vec — le strict nécessaire de géométrie : des vecteurs à trois composantes.
+
+use crate::core::noise::lerp;
+
+struct V3 {
+    x : f64;
+    y : f64;
+    z : f64;
+}
+
+fn v3(x : f64, y : f64, z : f64) : V3 {
+    return V3 { x: x, y: y, z: z };
+}
+
+fn dot(a : V3, b : V3) : f64 {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+fn along(o : V3, d : V3, t : f64) : V3 {
+    return v3(o.x + d.x * t, o.y + d.y * t, o.z + d.z * t);
+}
+
+fn unit(a : V3) : V3 {
+    let k : f64 = 1.0 / dot(a, a).max(0.000000000001).sqrt();
+    return v3(a.x * k, a.y * k, a.z * k);
+}
+
+fn mixV(a : V3, b : V3, t : f64) : V3 {
+    return v3(lerp(a.x, b.x, t), lerp(a.y, b.y, t), lerp(a.z, b.z, t));
+}

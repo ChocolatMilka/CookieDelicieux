@@ -4,13 +4,13 @@
 // calculer au démarrage permet d'y mettre beaucoup de détail (craquelures,
 // grain, pépites, morsure, marques de grille) sans rien payer à chaque image.
 
-use noise::crackle;
-use noise::fbm;
-use noise::hash2;
-use noise::lerp;
-use noise::noise2;
-use noise::sat;
-use noise::smooth;
+use crate::core::noise::crackle;
+use crate::core::noise::fbm;
+use crate::core::noise::hash2;
+use crate::core::noise::lerp;
+use crate::core::noise::noise2;
+use crate::core::noise::sat;
+use crate::core::noise::smooth;
 
 use smalt::Mem;
 

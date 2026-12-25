@@ -1,0 +1,35 @@
+// args — la ligne de commande.
+
+use std::lang::{IndexOutOfBoundsException, ParseException};
+use std::sys::process::{argc, argAt};
+
+/** L'argument `i`, ou vide. */
+fn arg(i : i32) : string {
+    try {
+        if (i < argc()) {
+            return argAt(i);
+        }
+    } catch e : IndexOutOfBoundsException {
+        return "";
+    }
+    return "";
+}
+
+/** Si `flag` figure sur la ligne de commande. */
+fn hasFlag(flag : string) : bool {
+    for (i of 1..argc()) {
+        if (arg(i) == flag) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** L'argument `i` en nombre, ou `other` s'il n'en est pas un. */
+fn num(i : i32, other : f64) : f64 {
+    try {
+        return arg(i).toF64();
+    } catch e : ParseException {
+        return other;
+    }
+}
